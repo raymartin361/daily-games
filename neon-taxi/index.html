@@ -1,0 +1,906 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Neon Taxi — Day 66</title>
+<meta name="description" content="Neon Taxi — 60 seconds of neon cab chaos. Drag to steer your taxi through the city — pick up passengers for 100, drop them at the beacon for a 250 fare, dodge traffic. Golden fares pay 5x. 3 hearts.">
+<script data-goatcounter="https://raymartin.goatcounter.com/count" async src="//gc.zgo.at/count.js"></script>
+<style>
+html,body{overflow:hidden;position:fixed;width:100%;overscroll-behavior:none}
+html,body{height:100%;margin:0;padding:0;background:#0a0618;touch-action:none;-webkit-user-select:none;user-select:none;font-family:'Segoe UI',system-ui,sans-serif}
+#c{position:fixed;inset:0;display:block;touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+/* Neon Taxi — Day 66. You drive a neon cab through the city for 60
+   seconds. Drag (or arrow keys) to steer left and right; the cab has
+   lateral velocity with damping, so it slides and drifts.
+   Passengers wait on the sidewalks: drive through their pickup zone
+   for 100 x combo, then a destination beacon appears ahead — drive
+   through it for a 250 x combo FARE. Every 6th passenger is GOLDEN
+   (fare pays 5x). Stars on the road are tips: 50 x combo. Chain 4
+   scoring events to raise the combo x1->x5. Traffic cars cost a heart
+   (3 hearts); a missed destination makes the passenger bail and resets
+   the combo. Speed ramps 240 -> 460 px/s. Flawless (no hearts lost)
+   +500. Best score persisted. */
+if (typeof document !== "undefined") {
+  document.addEventListener("touchmove", function (e) { e.preventDefault(); }, { passive: false });
+}
+
+//LOGIC-START
+var TaxiLogic = (function () {
+  var W = 480, H = 800;
+  var GAME_TIME = 60, MAX_HEARTS = 3;
+  var HUD_H = 76;
+  var TAXI_Y = 580, TAXI_R = 20, TAXI_HALF_W = 17, TAXI_HALF_LEN = 26;
+  var STAR_R = 16, STAR_POINTS = 50, PICKUP_POINTS = 100, FARE_POINTS = 250;
+  var FLAWLESS_BONUS = 500;
+  var PICKUP_RANGE_X = 70, PICKUP_RANGE_Y = 34;
+  var DEST_R = 36, DEST_RANGE_X = 60;
+  var CAR_R = 22, CAR_HALF_W = 18, CAR_HALF_LEN = 29;
+  var LANES = [110, 240, 370];
+  var STEER_ACCEL = 1900, STEER_DAMP = 3.4;
+  var INVULN_TIME = 1.2;
+  var PAX_LEFT_X = 48, PAX_RIGHT_X = 432;
+
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  function makeState() {
+    return { screen: "title", score: 0, best: 0, combo: 1, streak: 0,
+      scored: 0, stars: 0, pickups: 0, fares: 0, goldenFares: 0,
+      trafficHits: 0, missedDests: 0, hearts: MAX_HEARTS, timeLeft: GAME_TIME,
+      flawless: false, starSpawns: 0, paxSpawns: 0, carSpawns: 0,
+      carrying: false, goldenPax: false };
+  }
+  // combo: +1 every 4 consecutive scoring events, capped at x5.
+  function comboForStreak(streak) {
+    var c = 1 + Math.floor(streak / 4);
+    return c > 5 ? 5 : c;
+  }
+  function scorePoints(base, combo, golden) {
+    return base * combo * (golden ? 5 : 1);
+  }
+  function starPoints(combo) { return STAR_POINTS * combo; }
+  function pickupPoints(combo) { return PICKUP_POINTS * combo; }
+  function farePoints(combo, golden) { return FARE_POINTS * combo * (golden ? 5 : 1); }
+  // 1-based: the 6th, 12th, 18th... passenger spawned is GOLDEN.
+  function isGoldenPax(n) { return n % 6 === 0; }
+  // Circle overlap (strict): two circles touch when centre distance is
+  // less than the sum of their radii.
+  function circleHit(ax, ay, ar, bx, by, br) {
+    var dx = ax - bx, dy = ay - by, rr = ar + br;
+    return dx * dx + dy * dy < rr * rr;
+  }
+  // Pickup zone: the passenger is at the sidewalk and the cab crosses
+  // their row — the cab must be close in x (within PICKUP_RANGE_X) and
+  // the passenger's row must be within PICKUP_RANGE_Y of the cab's row.
+  function inPickupZone(taxiX, paxX, paxY) {
+    return Math.abs(taxiX - paxX) <= PICKUP_RANGE_X && Math.abs(paxY - TAXI_Y) <= PICKUP_RANGE_Y;
+  }
+  // Destination: the beacon pays when the cab crosses its row close in x.
+  function inDestZone(taxiX, destX, destY) {
+    return Math.abs(taxiX - destX) <= DEST_RANGE_X && Math.abs(destY - TAXI_Y) <= DEST_R;
+  }
+  // Lane centres for traffic and destinations.
+  function laneX(i) { return LANES[i % LANES.length]; }
+  function nearestLane(x) {
+    var best = 0, bd = 1e9;
+    for (var i = 0; i < LANES.length; i++) {
+      var d = Math.abs(LANES[i] - x);
+      if (d < bd) { bd = d; best = i; }
+    }
+    return best;
+  }
+  // The cab rushes faster as the minute goes on: 240 -> 460 px/s.
+  function speedAt(elapsed) {
+    return 240 + 220 * Math.min(1, elapsed / GAME_TIME);
+  }
+  // Traffic spawns faster as the minute goes on: 1.7s -> 1.0s.
+  function carInterval(elapsed) {
+    return Math.max(1.0, 1.7 - elapsed * 0.012);
+  }
+  // Steering: lateral velocity with damping. Input in [-1, 1]
+  // (drag offset / keys). accel pulls the velocity toward the input,
+  // damping bleeds it off so the cab slides and settles.
+  function steerVel(vel, input, dt) {
+    var v = vel + input * STEER_ACCEL * dt;
+    v *= Math.exp(-STEER_DAMP * dt);
+    return v;
+  }
+
+  return { W: W, H: H, GAME_TIME: GAME_TIME, MAX_HEARTS: MAX_HEARTS,
+    HUD_H: HUD_H, TAXI_Y: TAXI_Y, TAXI_R: TAXI_R, TAXI_HALF_W: TAXI_HALF_W, TAXI_HALF_LEN: TAXI_HALF_LEN,
+    STAR_R: STAR_R, STAR_POINTS: STAR_POINTS, PICKUP_POINTS: PICKUP_POINTS, FARE_POINTS: FARE_POINTS,
+    FLAWLESS_BONUS: FLAWLESS_BONUS, PICKUP_RANGE_X: PICKUP_RANGE_X, PICKUP_RANGE_Y: PICKUP_RANGE_Y,
+    DEST_R: DEST_R, DEST_RANGE_X: DEST_RANGE_X, CAR_R: CAR_R, CAR_HALF_W: CAR_HALF_W, CAR_HALF_LEN: CAR_HALF_LEN,
+    LANES: LANES, STEER_ACCEL: STEER_ACCEL,
+    STEER_DAMP: STEER_DAMP, INVULN_TIME: INVULN_TIME,
+    PAX_LEFT_X: PAX_LEFT_X, PAX_RIGHT_X: PAX_RIGHT_X,
+    clamp: clamp, makeState: makeState,
+    comboForStreak: comboForStreak, scorePoints: scorePoints,
+    starPoints: starPoints, pickupPoints: pickupPoints, farePoints: farePoints,
+    isGoldenPax: isGoldenPax, circleHit: circleHit,
+    inPickupZone: inPickupZone, inDestZone: inDestZone,
+    laneX: laneX, nearestLane: nearestLane,
+    speedAt: speedAt, carInterval: carInterval,
+    steerVel: steerVel };
+})();
+//LOGIC-END
+
+(function () {
+  var L = TaxiLogic;
+  var canvas = document.getElementById("c");
+  var ctx = canvas.getContext("2d");
+  var vw = 0, vh = 0, dpr = 1, scale = 1, ox = 0, oy = 0;
+  function resize() {
+    vw = window.innerWidth; vh = window.innerHeight;
+    dpr = Math.min(2, window.devicePixelRatio || 1);
+    canvas.width = vw * dpr; canvas.height = vh * dpr;
+    canvas.style.width = vw + "px"; canvas.style.height = vh + "px";
+    scale = Math.min(vw / L.W, vh / L.H);
+    ox = (vw - L.W * scale) / 2; oy = (vh - L.H * scale) / 2;
+  }
+  window.addEventListener("resize", resize);
+  window.addEventListener("orientationchange", resize);
+  resize();
+
+  var AC = null, muted = false;
+  try { muted = localStorage.getItem("neon_taxi_mute") === "1"; } catch (e) {}
+  function ac() {
+    if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
+    if (AC && AC.state === "suspended") AC.resume();
+    return AC;
+  }
+  function tone(freq, dur, type, vol, slideTo) {
+    if (muted) return;
+    var a = ac(); if (!a) return;
+    var o = a.createOscillator(), g = a.createGain();
+    o.type = type || "sine"; o.frequency.setValueAtTime(freq, a.currentTime);
+    if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, a.currentTime + dur);
+    g.gain.setValueAtTime(vol || 0.15, a.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, a.currentTime + dur);
+    o.connect(g); g.connect(a.destination); o.start(); o.stop(a.currentTime + dur);
+  }
+  function buzz(p) { try { if (navigator.vibrate && !muted) navigator.vibrate(p); } catch (e) {} }
+
+  var S = L.makeState();
+  try { S.best = parseInt(localStorage.getItem("neon_taxi_best") || "0", 10) || 0; } catch (e) {}
+  var elapsed = 0, scrollOff = 0;
+  var carT = 2.0, starT = 1.0, paxT = 2.5, safeT = 0, invuln = 0;
+  var taxi = { x: 240, targetX: 240, vel: 0 };
+  var cars = [], stars = [], pax = null, dest = null;
+  var particles = [], floats = [], windows = [], dashes = [];
+  var auto = (location.search.indexOf("auto=1") !== -1);
+  var flashRed = 0, flashGold = 0;
+  var keys = { left: false, right: false };
+  // Building windows scrolling down the sidewalks (parallax flavour).
+  for (var i = 0; i < 26; i++) {
+    windows.push({ x: Math.random() < 0.5 ? 6 + Math.random() * 28 : 446 + Math.random() * 28,
+      y: Math.random() * L.H, w: 8 + Math.random() * 10, h: 10 + Math.random() * 14,
+      lit: Math.random() < 0.6 });
+  }
+  for (var d2 = 0; d2 < 10; d2++) dashes.push({ y: Math.random() * L.H });
+
+  // Entities live in the world by distance s (fixed for road items).
+  // Screen y is derived each frame: y = TAXI_Y - (s - scrollOff).
+  // Traffic cars drive forward slower than the cab, so their s grows
+  // at half the scroll speed and they drift down the screen at half speed.
+  function entityY(ent) { return L.TAXI_Y - (ent.s - scrollOff); }
+  function spawnS() { return scrollOff + L.TAXI_Y + 40; }
+  function spawnStar() {
+    S.starSpawns++;
+    stars.push({ s: spawnS(), x: 60 + Math.random() * 360, golden: false, spin: 0 });
+  }
+  function spawnPax() {
+    S.paxSpawns++;
+    var golden = L.isGoldenPax(S.paxSpawns);
+    var side = Math.random() < 0.5 ? L.PAX_LEFT_X : L.PAX_RIGHT_X;
+    pax = { s: spawnS(), x: side, golden: golden, bob: 0 };
+  }
+  function spawnDest() {
+    var x = 80 + Math.random() * 320;
+    dest = { s: scrollOff + L.TAXI_Y + 420, x: x };
+  }
+  function spawnCar() {
+    S.carSpawns++;
+    var lane = Math.floor(Math.random() * L.LANES.length);
+    var s = spawnS();
+    // Don't wall the road: keep a vertical gap from any car in the same
+    // lane still near the top, so there is always a lane through.
+    for (var i = 0; i < cars.length; i++) {
+      var c = cars[i];
+      if (c.lane === lane && Math.abs(c.s - s) < 300) {
+        lane = (lane + 1) % L.LANES.length;
+        var blocked = false;
+        for (var j = 0; j < cars.length; j++) {
+          if (cars[j].lane === lane && Math.abs(cars[j].s - s) < 300) blocked = true;
+        }
+        if (blocked) return; // skip this spawn; next interval tries again
+        break;
+      }
+    }
+    var colors = ["#ff5e7a", "#5e8cff", "#b18cff", "#35f0ff", "#ff9d5c"];
+    cars.push({ s: s, lane: lane, x: L.laneX(lane), color: colors[S.carSpawns % colors.length] });
+  }
+  function reset() {
+    S = L.makeState();
+    try { S.best = parseInt(localStorage.getItem("neon_taxi_best") || "0", 10) || 0; } catch (e) {}
+    elapsed = 0; scrollOff = 0;
+    carT = 2.0; starT = 1.0; paxT = 2.5; safeT = 0; invuln = 0;
+    taxi = { x: 240, targetX: 240, vel: 0 };
+    cars = []; stars = []; pax = null; dest = null;
+    particles = []; floats = []; flashRed = 0; flashGold = 0;
+    window.__taxiState = S;
+  }
+  function start() {
+    reset();
+    S.screen = "playing";
+    tone(660, 0.12, "sine", 0.2, 990);
+  }
+  function endGame(outOfHearts) {
+    if (S.screen !== "playing") return;
+    S.screen = "over";
+    if (!outOfHearts && S.hearts === L.MAX_HEARTS && S.scored > 0) { S.flawless = true; S.score += L.FLAWLESS_BONUS; }
+    if (S.score > S.best) { S.best = S.score; try { localStorage.setItem("neon_taxi_best", String(S.best)); } catch (e) {} }
+    tone(220, 0.4, "sawtooth", 0.15, 110);
+    tone(880, 0.3, "sine", 0.12, 660);
+    window.__taxiState = S;
+  }
+  function addFloat(x, y, text, golden) {
+    floats.push({ x: x, y: y, text: text, t: 0, golden: !!golden });
+  }
+  function burst(x, y, color, n) {
+    for (var i = 0; i < n; i++) {
+      var a = Math.random() * Math.PI * 2, sp = 60 + Math.random() * 180;
+      particles.push({ x: x, y: y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, t: 0, color: color });
+    }
+  }
+  function hit(reason) {
+    if (invuln > 0) return;
+    S.hearts--;
+    S.trafficHits++;
+    S.streak = 0; S.combo = 1;
+    invuln = L.INVULN_TIME;
+    flashRed = 0.35;
+    tone(160, 0.35, "sawtooth", 0.2, 70);
+    buzz([50, 40, 50]);
+    addFloat(taxi.x, L.TAXI_Y - 50, reason + "  -1 \u2665", false);
+    burst(taxi.x, L.TAXI_Y, "#ff5e7a", 16);
+    window.__taxiState = S;
+    if (S.hearts <= 0) endGame(true);
+  }
+  function collectStar(st) {
+    var pts = L.scorePoints(L.STAR_POINTS, S.combo, st.golden);
+    S.score += pts;
+    S.stars++; S.scored++;
+    S.streak++;
+    S.combo = L.comboForStreak(S.streak);
+    addFloat(st.x, entityY(st) - 20, (st.golden ? "GOLD TIP +" : "TIP +") + pts, st.golden);
+    burst(st.x, entityY(st), st.golden ? "#ffd94a" : "#35f0ff", st.golden ? 22 : 10);
+    tone(st.golden ? 1170 : 880, 0.14, "sine", 0.18, st.golden ? 1760 : 1170);
+    buzz(st.golden ? [30, 30, 60] : 20);
+    if (st.golden) flashGold = 0.35;
+    window.__taxiState = S;
+  }
+  function pickupPax(p) {
+    var pts = L.pickupPoints(S.combo);
+    S.score += pts;
+    S.pickups++; S.scored++;
+    S.streak++;
+    S.combo = L.comboForStreak(S.streak);
+    S.carrying = true; S.goldenPax = p.golden;
+    pax = null;
+    spawnDest();
+    addFloat(p.x, L.TAXI_Y - 40, (p.golden ? "GOLD PAX +" : "PICKUP +") + pts, p.golden);
+    burst(p.x, L.TAXI_Y, p.golden ? "#ffd94a" : "#7dffb0", p.golden ? 22 : 12);
+    tone(p.golden ? 1170 : 920, 0.16, "sine", 0.2, p.golden ? 1760 : 1240);
+    buzz(p.golden ? [30, 30, 60] : 30);
+    if (p.golden) flashGold = 0.35;
+    window.__taxiState = S;
+  }
+  function deliverFare(d) {
+    var pts = L.farePoints(S.combo, S.goldenPax);
+    S.score += pts;
+    S.fares++; S.scored++;
+    if (S.goldenPax) S.goldenFares++;
+    S.streak++;
+    S.combo = L.comboForStreak(S.streak);
+    S.carrying = false; S.goldenPax = false;
+    dest = null;
+    addFloat(d.x, L.TAXI_Y - 50, (pts >= 1250 ? "GOLD FARE +" : "FARE +") + pts, pts >= 1250);
+    burst(d.x, L.TAXI_Y, "#7dffb0", 18);
+    tone(1040, 0.2, "sine", 0.22, 1560);
+    buzz([40, 40, 80]);
+    window.__taxiState = S;
+  }
+  function missDest(d) {
+    S.missedDests++;
+    S.streak = 0; S.combo = 1;
+    S.carrying = false; S.goldenPax = false;
+    dest = null;
+    addFloat(taxi.x, L.TAXI_Y - 50, "PAX BAILED — combo lost", false);
+    tone(300, 0.3, "sawtooth", 0.15, 180);
+    window.__taxiState = S;
+  }
+  // Autopilot: score candidate x positions — the waiting passenger or
+  // the destination beacon pulls hard, stars pull, traffic cars ahead
+  // push away, and staying near the current x is preferred.
+  function autopilot(dt) {
+    if (S.screen !== "playing") return;
+    var bestX = taxi.x, bestScore = -1e9, lx, i;
+    var target = null;
+    if (dest) target = dest.x;
+    else if (pax) target = pax.x;
+    for (lx = 50; lx <= L.W - 50; lx += 20) {
+      var score = -Math.abs(lx - taxi.x) * 0.4;
+      if (target !== null) score -= Math.abs(lx - target) * 1.2;
+      for (i = 0; i < stars.length; i++) {
+        var st = stars[i], sy = entityY(st);
+        if (sy < L.TAXI_Y && sy > L.TAXI_Y - 360) score += 100 - Math.abs(lx - st.x) * 0.5;
+      }
+      for (i = 0; i < cars.length; i++) {
+        var car = cars[i], cy = entityY(car);
+        var gap = L.TAXI_Y - cy;
+        if (cy < L.TAXI_Y && gap < 480) {
+          var prox = 1 - Math.abs(lx - car.x) / 100;
+          if (prox > 0) score -= 1400 * prox * (1 - gap / 560);
+        }
+      }
+      if (score > bestScore) { bestScore = score; bestX = lx; }
+    }
+    taxi.targetX = bestX;
+  }
+
+  function update(dt) {
+    if (S.screen !== "playing") return;
+    elapsed += dt;
+    S.timeLeft = Math.max(0, L.GAME_TIME - elapsed);
+    if (S.timeLeft <= 0) { endGame(false); return; }
+    if (flashRed > 0) flashRed -= dt;
+    if (flashGold > 0) flashGold -= dt;
+    if (invuln > 0) invuln -= dt;
+    if (safeT > 0) safeT -= dt;
+    var speed = L.speedAt(elapsed);
+    scrollOff += speed * dt;
+    // Steering: keys move the target, pointer sets it directly; the
+    // cab's lateral velocity follows the target with damping.
+    if (keys.left) taxi.targetX = L.clamp(taxi.targetX - 420 * dt, 50, L.W - 50);
+    if (keys.right) taxi.targetX = L.clamp(taxi.targetX + 420 * dt, 50, L.W - 50);
+    var input = L.clamp((taxi.targetX - taxi.x) / 60, -1, 1);
+    taxi.vel = L.steerVel(taxi.vel, input, dt);
+    taxi.x += taxi.vel * dt;
+    taxi.x = L.clamp(taxi.x, 50, L.W - 50);
+    // Spawning (paused during a debug safe window).
+    if (safeT <= 0) {
+      carT -= dt;
+      if (carT <= 0) { spawnCar(); carT = L.carInterval(elapsed); }
+      starT -= dt;
+      if (starT <= 0) { spawnStar(); starT = 1.4 + Math.random() * 0.7; }
+      if (!pax && !S.carrying) {
+        paxT -= dt;
+        if (paxT <= 0) { spawnPax(); paxT = 5.5 + Math.random() * 1.5; }
+      }
+    }
+    // Traffic cars drive forward slower than the cab: their world
+    // distance grows at half the scroll speed.
+    var i, car, st, prevY, y;
+    for (i = 0; i < cars.length; i++) {
+      cars[i].s += speed * 0.5 * dt;
+      if (entityY(cars[i]) > L.H + 80) cars.splice(i, 1), i--;
+    }
+    // Passenger pickup / miss as they cross the cab's row.
+    if (pax) {
+      y = entityY(pax);
+      prevY = y - speed * dt;
+      if (prevY < L.TAXI_Y && y >= L.TAXI_Y) {
+        if (L.inPickupZone(taxi.x, pax.x, y)) pickupPax(pax);
+        else pax = null; // they hail the next cab; no penalty
+      } else if (y > L.H + 40) pax = null;
+    }
+    // Destination delivery / miss as it crosses the cab's row.
+    if (dest) {
+      y = entityY(dest);
+      prevY = y - speed * dt;
+      if (prevY < L.TAXI_Y && y >= L.TAXI_Y) {
+        if (L.inDestZone(taxi.x, dest.x, y)) deliverFare(dest);
+        else missDest(dest);
+      } else if (y > L.H + 40) missDest(dest);
+    }
+    // Collisions with traffic.
+    if (invuln <= 0) {
+      for (i = cars.length - 1; i >= 0; i--) {
+        car = cars[i];
+        if (L.circleHit(taxi.x, L.TAXI_Y, L.TAXI_R, car.x, entityY(car), L.CAR_R)) {
+          hit("CRASH!");
+          cars.splice(i, 1);
+          break;
+        }
+      }
+    }
+    // Star tips.
+    for (i = stars.length - 1; i >= 0; i--) {
+      st = stars[i];
+      st.spin += dt * 2;
+      if (L.circleHit(taxi.x, L.TAXI_Y, L.TAXI_R, st.x, entityY(st), L.STAR_R)) {
+        collectStar(st);
+        stars.splice(i, 1);
+      } else if (entityY(st) > L.H + 40) {
+        stars.splice(i, 1);
+      }
+    }
+    // Sidewalk windows and lane dashes scroll with the road.
+    for (i = 0; i < windows.length; i++) {
+      windows[i].y += speed * 0.9 * dt;
+      if (windows[i].y > L.H + 20) { windows[i].y = -20; windows[i].lit = Math.random() < 0.6; }
+    }
+    for (i = 0; i < dashes.length; i++) {
+      dashes[i].y += speed * dt;
+      if (dashes[i].y > L.H + 40) dashes[i].y = -40;
+    }
+    if (auto) autopilot(dt);
+    for (var p = particles.length - 1; p >= 0; p--) {
+      var pp = particles[p];
+      pp.t += dt; pp.x += pp.vx * dt; pp.y += pp.vy * dt; pp.vy += 200 * dt;
+      if (pp.t > 0.6) particles.splice(p, 1);
+    }
+    for (var f = floats.length - 1; f >= 0; f--) {
+      floats[f].t += dt; floats[f].y -= 40 * dt;
+      if (floats[f].t > 1.1) floats.splice(f, 1);
+    }
+  }
+
+  function drawStarShape(x, y, r, rot, golden) {
+    ctx.save();
+    ctx.translate(x, y); ctx.rotate(rot);
+    ctx.beginPath();
+    for (var i = 0; i < 10; i++) {
+      var rr = i % 2 === 0 ? r : r * 0.45;
+      var a = -Math.PI / 2 + i * Math.PI / 5;
+      if (i === 0) ctx.moveTo(Math.cos(a) * rr, Math.sin(a) * rr);
+      else ctx.lineTo(Math.cos(a) * rr, Math.sin(a) * rr);
+    }
+    ctx.closePath();
+    // Gradient created AFTER the translate: gradients sample through the
+    // fill-time CTM, so creating one before the transform paints it white.
+    var g = ctx.createRadialGradient(0, 0, r * 0.1, 0, 0, r);
+    if (golden) { g.addColorStop(0, "#ffffff"); g.addColorStop(0.5, "#ffd94a"); g.addColorStop(1, "#ff9d5c"); }
+    else { g.addColorStop(0, "#ffffff"); g.addColorStop(0.5, "#35f0ff"); g.addColorStop(1, "#0a5a8a"); }
+    ctx.fillStyle = g; ctx.shadowColor = golden ? "#ffd94a" : "#35f0ff"; ctx.shadowBlur = 14;
+    ctx.fill();
+    ctx.restore();
+  }
+  function drawTaxi() {
+    ctx.save();
+    ctx.translate(taxi.x, L.TAXI_Y);
+    if (invuln > 0 && Math.floor(performance.now() / 120) % 2 === 0) ctx.globalAlpha = 0.35;
+    // Lean into the slide.
+    var lean = L.clamp(taxi.vel / 1400, -0.35, 0.35);
+    ctx.rotate(lean);
+    // Headlight beams ahead of the cab.
+    ctx.fillStyle = "rgba(255,240,170,0.10)";
+    ctx.beginPath();
+    ctx.moveTo(-12, -26); ctx.lineTo(-34, -120); ctx.lineTo(6, -120); ctx.lineTo(-4, -26); ctx.closePath(); ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(12, -26); ctx.lineTo(-6, -120); ctx.lineTo(34, -120); ctx.lineTo(4, -26); ctx.closePath(); ctx.fill();
+    // Cab body: a yellow neon capsule, nose up.
+    var bg = ctx.createLinearGradient(0, -26, 0, 26);
+    bg.addColorStop(0, "#ffe94a"); bg.addColorStop(0.5, "#ffc93a"); bg.addColorStop(1, "#e89b00");
+    ctx.fillStyle = bg; ctx.shadowColor = "#ffd94a"; ctx.shadowBlur = 16;
+    ctx.beginPath();
+    ctx.moveTo(0, -26);
+    ctx.quadraticCurveTo(17, -20, 17, 0);
+    ctx.quadraticCurveTo(17, 20, 0, 26);
+    ctx.quadraticCurveTo(-17, 20, -17, 0);
+    ctx.quadraticCurveTo(-17, -20, 0, -26);
+    ctx.closePath(); ctx.fill();
+    ctx.shadowBlur = 0;
+    // Windshield + rear window.
+    ctx.fillStyle = "#0b0620";
+    ctx.beginPath(); ctx.ellipse(0, -14, 11, 7, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(0, 15, 10, 6, 0, 0, Math.PI * 2); ctx.fill();
+    // Checker band across the middle.
+    ctx.fillStyle = "#111";
+    for (var i = 0; i < 4; i++) {
+      ctx.fillRect(-17 + i * 9, -3, 4.5, 6);
+      ctx.fillRect(-17 + i * 9 + 4.5, -3, 4.5, 6);
+    }
+    ctx.fillStyle = "#fff";
+    for (var j = 0; j < 4; j++) {
+      ctx.fillRect(-17 + j * 9 + 4.5, -3, 4.5, 3);
+      ctx.fillRect(-17 + j * 9, 0, 4.5, 3);
+    }
+    // Roof TAXI sign.
+    ctx.fillStyle = "#111";
+    ctx.fillRect(-11, -9, 22, 8);
+    ctx.fillStyle = "#ffd94a"; ctx.font = "bold 7px 'Segoe UI',sans-serif"; ctx.textAlign = "center";
+    ctx.fillText("TAXI", 0, -2.5);
+    // Headlights + taillights.
+    ctx.fillStyle = "#fffbe0"; ctx.shadowColor = "#fffbe0"; ctx.shadowBlur = 10;
+    ctx.beginPath(); ctx.arc(-10, -25, 3, 0, Math.PI * 2); ctx.arc(10, -25, 3, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#ff5e7a"; ctx.shadowColor = "#ff5e7a";
+    ctx.beginPath(); ctx.arc(-10, 25, 3, 0, Math.PI * 2); ctx.arc(10, 25, 3, 0, Math.PI * 2); ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.restore();
+  }
+  function drawCar(car) {
+    var x = car.x, y = entityY(car);
+    ctx.save();
+    ctx.translate(x, y);
+    // Gradient created AFTER the translate.
+    var g = ctx.createLinearGradient(0, -29, 0, 29);
+    g.addColorStop(0, "#ffffff"); g.addColorStop(0.25, car.color); g.addColorStop(1, "#1a0a24");
+    ctx.fillStyle = g; ctx.shadowColor = car.color; ctx.shadowBlur = 12;
+    ctx.beginPath();
+    ctx.moveTo(0, -29);
+    ctx.quadraticCurveTo(18, -22, 18, 0);
+    ctx.quadraticCurveTo(18, 22, 0, 29);
+    ctx.quadraticCurveTo(-18, 22, -18, 0);
+    ctx.quadraticCurveTo(-18, -22, 0, -29);
+    ctx.closePath(); ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = "#0b0620";
+    ctx.beginPath(); ctx.ellipse(0, -12, 11, 7, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(0, 14, 10, 6, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#ff5e7a"; ctx.shadowColor = "#ff5e7a"; ctx.shadowBlur = 8;
+    ctx.beginPath(); ctx.arc(-10, 28, 3, 0, Math.PI * 2); ctx.arc(10, 28, 3, 0, Math.PI * 2); ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.restore();
+  }
+  function drawPax(p) {
+    var x = p.x, y = entityY(p);
+    ctx.save();
+    ctx.translate(x, y);
+    var pulse = 0.6 + 0.4 * Math.sin(performance.now() / 200);
+    // Glowing pickup ring.
+    ctx.strokeStyle = p.golden ? "#ffd94a" : "#7dffb0";
+    ctx.globalAlpha = pulse;
+    ctx.lineWidth = 3; ctx.shadowColor = p.golden ? "#ffd94a" : "#7dffb0"; ctx.shadowBlur = 14;
+    ctx.beginPath(); ctx.arc(0, 0, 26, 0, Math.PI * 2); ctx.stroke();
+    ctx.globalAlpha = 1; ctx.shadowBlur = 0;
+    // Person: head + body.
+    var hg = ctx.createRadialGradient(-3, -14, 1, 0, -12, 9);
+    hg.addColorStop(0, "#ffffff"); hg.addColorStop(0.6, p.golden ? "#ffd94a" : "#7dffb0"); hg.addColorStop(1, "#0d5c2e");
+    ctx.fillStyle = hg; ctx.shadowColor = p.golden ? "#ffd94a" : "#7dffb0"; ctx.shadowBlur = 10;
+    ctx.beginPath(); ctx.arc(0, -12, 8, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = p.golden ? "#ffd94a" : "#7dffb0";
+    ctx.beginPath(); ctx.moveTo(0, -4); ctx.quadraticCurveTo(10, 2, 8, 12); ctx.lineTo(-8, 12); ctx.quadraticCurveTo(-10, 2, 0, -4); ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = p.golden ? "#ffd94a" : "#7dffb0";
+    ctx.font = "bold 16px 'Segoe UI',sans-serif"; ctx.textAlign = "center";
+    ctx.fillText("!", 0, -30);
+    if (p.golden) {
+      ctx.fillStyle = "#ffd94a"; ctx.font = "bold 11px 'Segoe UI',sans-serif";
+      ctx.fillText("GOLD 5x", 0, 30);
+    }
+    ctx.restore();
+  }
+  function drawDest(d) {
+    var x = d.x, y = entityY(d);
+    ctx.save();
+    ctx.translate(x, y);
+    var pulse = 0.6 + 0.4 * Math.sin(performance.now() / 180);
+    // Beacon ring + dashed circle.
+    ctx.strokeStyle = S.goldenPax ? "#ffd94a" : "#7dffb0";
+    ctx.globalAlpha = pulse; ctx.lineWidth = 4;
+    ctx.shadowColor = S.goldenPax ? "#ffd94a" : "#7dffb0"; ctx.shadowBlur = 16;
+    ctx.beginPath(); ctx.arc(0, 0, L.DEST_R, 0, Math.PI * 2); ctx.stroke();
+    ctx.setLineDash([8, 8]);
+    ctx.beginPath(); ctx.arc(0, 0, L.DEST_R + 10, 0, Math.PI * 2); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.globalAlpha = 1; ctx.shadowBlur = 0;
+    // Flag pin in the middle.
+    ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(0, 10); ctx.lineTo(0, -12); ctx.stroke();
+    ctx.fillStyle = S.goldenPax ? "#ffd94a" : "#7dffb0";
+    ctx.beginPath(); ctx.moveTo(0, -12); ctx.lineTo(16, -7); ctx.lineTo(0, -2); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = S.goldenPax ? "#ffd94a" : "#7dffb0";
+    ctx.font = "bold 12px 'Segoe UI',sans-serif"; ctx.textAlign = "center";
+    ctx.fillText(S.goldenPax ? "GOLD FARE 1250" : "FARE 250", 0, -L.DEST_R - 16);
+    ctx.restore();
+  }
+  function drawRoad() {
+    // Asphalt.
+    var road = ctx.createLinearGradient(0, 0, L.W, 0);
+    road.addColorStop(0, "#1c1030"); road.addColorStop(0.5, "#241a3e"); road.addColorStop(1, "#1c1030");
+    ctx.fillStyle = road; ctx.fillRect(44, 0, L.W - 88, L.H);
+    // Sidewalks.
+    ctx.fillStyle = "#120a24";
+    ctx.fillRect(0, 0, 44, L.H);
+    ctx.fillRect(L.W - 44, 0, L.W, L.H);
+    // Building windows scrolling down the sidewalks.
+    for (var w = 0; w < windows.length; w++) {
+      var win = windows[w];
+      ctx.fillStyle = win.lit ? "rgba(255,217,74,0.55)" : "rgba(120,140,220,0.25)";
+      ctx.fillRect(win.x, win.y, win.w, win.h);
+    }
+    // Neon curb lines.
+    ctx.strokeStyle = "#ff8cd1"; ctx.lineWidth = 3; ctx.shadowColor = "#ff8cd1"; ctx.shadowBlur = 10;
+    ctx.beginPath(); ctx.moveTo(44, 0); ctx.lineTo(44, L.H); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(L.W - 44, 0); ctx.lineTo(L.W - 44, L.H); ctx.stroke();
+    ctx.shadowBlur = 0;
+    // Lane dashes (2 lane lines, scrolling).
+    ctx.strokeStyle = "rgba(160,220,255,0.45)"; ctx.lineWidth = 4;
+    ctx.setLineDash([26, 30]);
+    ctx.lineDashOffset = -(scrollOff % 56);
+    ctx.beginPath(); ctx.moveTo(170, 0); ctx.lineTo(170, L.H); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(310, 0); ctx.lineTo(310, L.H); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.lineDashOffset = 0;
+  }
+
+  function render() {
+    // Clear the whole canvas first: anything drawn outside the world rect
+    // would otherwise persist in the letterbox bars.
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = "#0a0618";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.setTransform(dpr * scale, 0, 0, dpr * scale, dpr * ox, dpr * oy);
+    ctx.save();
+    ctx.beginPath(); ctx.rect(0, 0, L.W, L.H); ctx.clip();
+    // Night sky above the road.
+    var sky = ctx.createLinearGradient(0, 0, 0, L.H);
+    sky.addColorStop(0, "#0a0618"); sky.addColorStop(0.6, "#120a2a"); sky.addColorStop(1, "#1c1030");
+    ctx.fillStyle = sky; ctx.fillRect(0, 0, L.W, L.H);
+    drawRoad();
+    // Destination, passenger, stars, cars, then the cab.
+    if (dest) drawDest(dest);
+    if (pax) drawPax(pax);
+    for (var s = 0; s < stars.length; s++) {
+      drawStarShape(stars[s].x, entityY(stars[s]), 16, stars[s].spin, false);
+    }
+    for (var o = 0; o < cars.length; o++) drawCar(cars[o]);
+    drawTaxi();
+    // Passenger-aboard indicator above the cab.
+    if (S.carrying) {
+      ctx.fillStyle = S.goldenPax ? "#ffd94a" : "#7dffb0";
+      ctx.font = "bold 13px 'Segoe UI',sans-serif"; ctx.textAlign = "center";
+      ctx.fillText(S.goldenPax ? "GOLD PAX ABOARD — find the beacon!" : "PAX ABOARD — find the beacon!", taxi.x, L.TAXI_Y - 44);
+    }
+    // Particles.
+    for (var p = 0; p < particles.length; p++) {
+      var pp = particles[p];
+      ctx.globalAlpha = 1 - pp.t / 0.6;
+      ctx.fillStyle = pp.color;
+      ctx.beginPath(); ctx.arc(pp.x, pp.y, 4, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    // Floating score text.
+    ctx.textAlign = "center";
+    for (var fl2 = 0; fl2 < floats.length; fl2++) {
+      var fl = floats[fl2];
+      ctx.globalAlpha = 1 - fl.t / 1.1;
+      ctx.fillStyle = fl.golden ? "#ffd94a" : "#ffffff";
+      ctx.font = "bold 22px 'Segoe UI',sans-serif";
+      ctx.fillText(fl.text, fl.x, fl.y);
+    }
+    ctx.globalAlpha = 1;
+    // Red flash on a hit / gold flash on golden pickup.
+    if (flashRed > 0) { ctx.fillStyle = "rgba(255,40,70," + (flashRed * 0.6) + ")"; ctx.fillRect(0, 0, L.W, L.H); }
+    if (flashGold > 0) { ctx.fillStyle = "rgba(255,217,74," + (flashGold * 0.35) + ")"; ctx.fillRect(0, 0, L.W, L.H); }
+    drawHUD();
+    if (S.screen === "title") drawTitle();
+    else if (S.screen === "over") drawOver();
+    ctx.restore();
+  }
+  function drawHUD() {
+    ctx.save();
+    ctx.fillStyle = "rgba(10,6,24,0.72)";
+    ctx.fillRect(0, 0, L.W, L.HUD_H);
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#ffffff"; ctx.font = "bold 24px 'Segoe UI',sans-serif";
+    ctx.fillText("SCORE " + S.score, 14, 32);
+    ctx.textAlign = "center";
+    ctx.fillStyle = S.timeLeft <= 10 ? "#ff5e7a" : "#9ff3ff";
+    ctx.font = "bold 28px 'Segoe UI',sans-serif";
+    ctx.fillText(Math.ceil(S.timeLeft) + "s", L.W / 2, 34);
+    ctx.textAlign = "right";
+    ctx.fillStyle = "#ff5e7a"; ctx.font = "bold 24px 'Segoe UI',sans-serif";
+    var hearts = "";
+    for (var h = 0; h < L.MAX_HEARTS; h++) hearts += h < S.hearts ? "\u2665" : "\u00B7";
+    ctx.fillText(hearts, L.W - 14, 32);
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#ffd94a"; ctx.font = "bold 15px 'Segoe UI',sans-serif";
+    ctx.fillText("COMBO x" + S.combo + "  ·  PICKUPS " + S.pickups + "  ·  FARES " + S.fares, 14, 60);
+    ctx.textAlign = "right";
+    ctx.fillStyle = S.carrying ? "#7dffb0" : "#9ff3ff"; ctx.font = "bold 15px 'Segoe UI',sans-serif";
+    ctx.fillText(S.carrying ? (S.goldenPax ? "GOLD PAX ABOARD" : "PAX ABOARD") : "NO PASSENGER", L.W - 14, 60);
+    ctx.restore();
+  }
+  function drawTitle() {
+    ctx.save();
+    ctx.fillStyle = "rgba(10,6,24,0.9)";
+    ctx.fillRect(0, 0, L.W, L.H);
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#ffd94a"; ctx.shadowColor = "#ffd94a"; ctx.shadowBlur = 22;
+    ctx.font = "bold 52px 'Segoe UI',sans-serif";
+    ctx.fillText("NEON", L.W / 2, 250);
+    ctx.fillStyle = "#ff8cd1"; ctx.shadowColor = "#ff8cd1";
+    ctx.fillText("TAXI", L.W / 2, 310);
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = "#ffffff"; ctx.font = "bold 20px 'Segoe UI',sans-serif";
+    ctx.fillText("60 seconds of neon cab chaos!", L.W / 2, 356);
+    ctx.fillStyle = "#9ff3ff"; ctx.font = "17px 'Segoe UI',sans-serif";
+    ctx.fillText("Drag to steer — pick up passengers,", L.W / 2, 400);
+    ctx.fillText("drop them at the beacon for the fare!", L.W / 2, 428);
+    ctx.fillStyle = "#ffd94a";
+    ctx.fillText("Pickup 100 · Fare 250 · Golden fares pay 5x", L.W / 2, 456);
+    ctx.fillStyle = "#ff8ca0";
+    ctx.fillText("Traffic costs a heart — you have 3", L.W / 2, 484);
+    var pulse = 0.7 + 0.3 * Math.sin(performance.now() / 300);
+    ctx.globalAlpha = pulse;
+    ctx.fillStyle = "#ffffff"; ctx.font = "bold 22px 'Segoe UI',sans-serif";
+    ctx.fillText("TAP TO START", L.W / 2, 580);
+    ctx.globalAlpha = 1;
+    ctx.font = "15px 'Segoe UI',sans-serif";
+    ctx.fillStyle = "#9ff3ff";
+    ctx.fillText("BEST " + S.best, L.W / 2, 618);
+    ctx.restore();
+  }
+  function drawOver() {
+    ctx.save();
+    ctx.fillStyle = "rgba(10,6,24,0.82)";
+    ctx.fillRect(0, 0, L.W, L.H);
+    ctx.textAlign = "center";
+    ctx.fillStyle = S.hearts <= 0 ? "#ff5e7a" : "#ffd94a";
+    ctx.shadowColor = S.hearts <= 0 ? "#ff5e7a" : "#ffd94a"; ctx.shadowBlur = 18;
+    ctx.font = "bold 44px 'Segoe UI',sans-serif";
+    ctx.fillText(S.hearts <= 0 ? "OUT OF CABS!" : "TIME'S UP!", L.W / 2, 250);
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "bold 30px 'Segoe UI',sans-serif";
+    ctx.fillText("SCORE " + S.score, L.W / 2, 320);
+    ctx.fillStyle = "#9ff3ff";
+    ctx.font = "19px 'Segoe UI',sans-serif";
+    ctx.fillText("Pickups " + S.pickups + "  ·  Fares " + S.fares + "  ·  Tips " + S.stars + "  ·  Crashes " + S.trafficHits, L.W / 2, 360);
+    if (S.flawless) {
+      ctx.fillStyle = "#ffd94a";
+      ctx.font = "bold 20px 'Segoe UI',sans-serif";
+      ctx.fillText("FLAWLESS +500 — no hearts lost!", L.W / 2, 396);
+    }
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "bold 19px 'Segoe UI',sans-serif";
+    ctx.fillText("BEST " + S.best, L.W / 2, 440);
+    var pulse = 0.7 + 0.3 * Math.sin(performance.now() / 300);
+    ctx.globalAlpha = pulse;
+    ctx.fillText("TAP TO PLAY AGAIN", L.W / 2, 520);
+    ctx.globalAlpha = 1;
+    ctx.restore();
+  }
+
+  function toWorld(e) {
+    var r = canvas.getBoundingClientRect();
+    return { x: (e.clientX - r.left - ox) / scale, y: (e.clientY - r.top - oy) / scale };
+  }
+  function onDown(e) {
+    if (S.screen === "title" || S.screen === "over") { start(); return; }
+    if (S.screen !== "playing") return;
+    var w = toWorld(e);
+    taxi.targetX = L.clamp(w.x, 50, L.W - 50);
+    e.preventDefault();
+  }
+  function onMove(e) {
+    if (S.screen !== "playing") return;
+    var w = toWorld(e);
+    taxi.targetX = L.clamp(w.x, 50, L.W - 50);
+    e.preventDefault();
+  }
+  canvas.addEventListener("pointerdown", onDown);
+  canvas.addEventListener("pointermove", onMove);
+  window.addEventListener("keydown", function (e) {
+    if (e.key === "Enter" && (S.screen === "title" || S.screen === "over")) start();
+    if (e.key === "ArrowLeft" || e.key === "a" || e.key === "A") keys.left = true;
+    if (e.key === "ArrowRight" || e.key === "d" || e.key === "D") keys.right = true;
+    if (e.key === "m" || e.key === "M") { muted = !muted; try { localStorage.setItem("neon_taxi_mute", muted ? "1" : "0"); } catch (err) {} }
+  });
+  window.addEventListener("keyup", function (e) {
+    if (e.key === "ArrowLeft" || e.key === "a" || e.key === "A") keys.left = false;
+    if (e.key === "ArrowRight" || e.key === "d" || e.key === "D") keys.right = false;
+  });
+
+  window.__taxiState = S;
+  window.__taxiDebug = {
+    state: function () {
+      return { screen: S.screen, score: S.score, combo: S.combo, streak: S.streak,
+        scored: S.scored, stars: S.stars, pickups: S.pickups, fares: S.fares,
+        goldenFares: S.goldenFares, trafficHits: S.trafficHits, missedDests: S.missedDests,
+        hearts: S.hearts, carrying: S.carrying, goldenPax: S.goldenPax,
+        timeLeft: Math.round(S.timeLeft * 10) / 10,
+        taxi: { x: Math.round(taxi.x), targetX: Math.round(taxi.targetX), vel: Math.round(taxi.vel) },
+        cars: cars.length, starCount: stars.length, hasPax: !!pax, hasDest: !!dest,
+        invuln: Math.round(invuln * 100) / 100,
+        scrollOff: Math.round(scrollOff) };
+    },
+    start: function () { start(); },
+    setAuto: function (v) { auto = v; },
+    // Park the cab mid-road so nothing else interferes with a check.
+    parkTaxi: function () {
+      taxi.x = 240;
+      taxi.targetX = 240;
+      taxi.vel = 0;
+    },
+    // Place a tip star right on the cab: must collect exactly 50 x combo.
+    // Spawning is paused 4s so nothing else interferes.
+    debugStar: function () {
+      if (S.screen !== "playing") return null;
+      window.__taxiDebug.parkTaxi();
+      cars = []; stars = []; pax = null; dest = null; safeT = 4;
+      stars.push({ s: scrollOff, x: 240, golden: false, spin: 0 });
+      return { score: S.score, combo: S.combo, stars: S.stars };
+    },
+    // Place a GOLDEN tip star right on the cab: exactly 250 x combo.
+    debugGoldenStar: function () {
+      if (S.screen !== "playing") return null;
+      window.__taxiDebug.parkTaxi();
+      cars = []; stars = []; pax = null; dest = null; safeT = 4;
+      stars.push({ s: scrollOff, x: 240, golden: true, spin: 0 });
+      return { score: S.score, combo: S.combo, stars: S.stars };
+    },
+    // Place a passenger right on the cab's row, on the cab: must pick up
+    // exactly 100 x combo and put a passenger aboard.
+    debugPickup: function () {
+      if (S.screen !== "playing") return null;
+      window.__taxiDebug.parkTaxi();
+      cars = []; stars = []; pax = null; dest = null; safeT = 4;
+      pax = { s: scrollOff + 40, x: 240, golden: false, bob: 0 };
+      return { score: S.score, combo: S.combo, pickups: S.pickups, carrying: S.carrying };
+    },
+    // Put a passenger aboard, then place the destination beacon right on
+    // the cab: must pay exactly 250 x combo.
+    debugFare: function () {
+      if (S.screen !== "playing") return null;
+      window.__taxiDebug.parkTaxi();
+      cars = []; stars = []; pax = null; dest = null; safeT = 4;
+      S.carrying = true; S.goldenPax = false;
+      dest = { s: scrollOff + 40, x: 240 };
+      return { score: S.score, combo: S.combo, fares: S.fares, carrying: S.carrying };
+    },
+    // Put a GOLDEN passenger aboard, then place the beacon on the cab:
+    // must pay exactly 1250 x combo.
+    debugGoldenFare: function () {
+      if (S.screen !== "playing") return null;
+      window.__taxiDebug.parkTaxi();
+      cars = []; stars = []; pax = null; dest = null; safeT = 4;
+      S.carrying = true; S.goldenPax = true;
+      dest = { s: scrollOff + 40, x: 240 };
+      return { score: S.score, combo: S.combo, fares: S.fares, goldenFares: S.goldenFares, carrying: S.carrying };
+    },
+    // Place a traffic car overlapping the cab: exactly -1 heart,
+    // traffic hit counted, combo reset.
+    debugTraffic: function () {
+      if (S.screen !== "playing") return null;
+      window.__taxiDebug.parkTaxi();
+      cars = []; stars = []; pax = null; dest = null; safeT = 4; invuln = 0;
+      cars.push({ s: scrollOff, lane: 1, x: 240, color: "#ff5e7a" });
+      return { hearts: S.hearts, trafficHits: S.trafficHits, combo: S.combo, score: S.score };
+    },
+    // Put a passenger aboard, then place the beacon far from the cab so
+    // it crosses the cab's row unmet: passenger bails, combo resets,
+    // no heart lost.
+    debugMissDest: function () {
+      if (S.screen !== "playing") return null;
+      window.__taxiDebug.parkTaxi();
+      cars = []; stars = []; pax = null; dest = null; safeT = 4;
+      S.carrying = true; S.goldenPax = false;
+      dest = { s: scrollOff + 40, x: 90 };
+      return { hearts: S.hearts, missedDests: S.missedDests, combo: S.combo, score: S.score, carrying: S.carrying };
+    }
+  };
+
+  reset();
+  var last = performance.now();
+  function frame(now) {
+    var dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    update(dt);
+    render();
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+  if (auto) start();
+})();
+</script>
+</body>
+</html>
