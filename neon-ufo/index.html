@@ -1,0 +1,744 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Neon UFO — Day 68</title>
+<meta name="description" content="Neon UFO — 60 seconds of neon abduction chaos! Drag to fly your UFO over the farm — tap BEAM to tractor-beam cows up for 100 x combo, chain 4 abductions to raise it to x5, golden cows pay 5x. Fighter jets cost a heart. How many cows can you beam up?">
+<script data-goatcounter="https://raymartin.goatcounter.com/count" async src="//gc.zgo.at/count.js"></script>
+<style>
+html,body{overflow:hidden;position:fixed;width:100%;overscroll-behavior:none}
+html,body{height:100%;margin:0;padding:0;background:#0a0618;touch-action:none;-webkit-user-select:none;user-select:none;font-family:'Segoe UI',system-ui,sans-serif}
+#c{position:fixed;inset:0;display:block;touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+/* Neon UFO — Day 68. You pilot a neon UFO over a farm for 60 seconds.
+   Drag (or arrow keys) to steer in 2D; tap BEAM (or Space) to pulse the
+   tractor beam — any cow caught in the beam is lifted to the ship.
+   Abductions pay 100 x combo; every 6th cow spawned is GOLDEN (5x).
+   Chain 4 abductions to raise the combo x1->x5. A cow that wanders off
+   the far edge escapes and resets the combo. Fighter jets crossing the
+   sky cost a heart (3 hearts) and reset the combo.
+   Speed ramps 260 -> 460 px/s. Flawless (no hearts lost) +500.
+   Best score persisted. */
+if (typeof document !== "undefined") {
+  document.addEventListener("touchmove", function (e) { e.preventDefault(); }, { passive: false });
+}
+
+//LOGIC-START
+var UfoLogic = (function () {
+  var W = 480, H = 800;
+  var GAME_TIME = 60, MAX_HEARTS = 3;
+  var HUD_H = 76;
+  var UFO_X0 = 240, UFO_Y0 = 240, UFO_R = 22, UFO_HIT_R = 18;
+  var GROUND_Y = 730;
+  var COW_R = 16, COW_POINTS = 100;
+  var BEAM_HALF = 48, BEAM_TIME = 1.5, BEAM_CD = 0.9;
+  var LIFT_SPEED = 380, FALL_SPEED = 420;
+  var JET_R = 22;
+  var FLAWLESS_BONUS = 500;
+  var STEER_ACCEL = 1900, STEER_DAMP = 3.4;
+  var INVULN_TIME = 1.2;
+  var BEAM_X = 412, BEAM_Y = 712, BEAM_R = 42;
+
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  function makeState() {
+    return { screen: "title", score: 0, best: 0, combo: 1, streak: 0,
+      scored: 0, cows: 0, goldenCows: 0, cowSpawns: 0, cowEscapes: 0,
+      jetHits: 0, hearts: MAX_HEARTS, timeLeft: GAME_TIME,
+      flawless: false };
+  }
+  // combo: +1 every 4 consecutive scoring events, capped at x5.
+  function comboForStreak(streak) {
+    var c = 1 + Math.floor(streak / 4);
+    return c > 5 ? 5 : c;
+  }
+  function scorePoints(base, combo, golden) {
+    return base * combo * (golden ? 5 : 1);
+  }
+  function cowPoints(combo, golden) { return scorePoints(COW_POINTS, combo, golden); }
+  // every 6th cow spawned is golden (visibly gold, pays 5x).
+  function isGoldenSpawn(n) { return n > 0 && n % 6 === 0; }
+  function circleHit(x1, y1, r1, x2, y2, r2) {
+    var dx = x2 - x1, dy = y2 - y1, rr = r1 + r2;
+    return dx * dx + dy * dy < rr * rr;
+  }
+  // cow is caught in the beam when its x is within the beam column.
+  function inBeamColumn(ux, cx) { return Math.abs(cx - ux) <= BEAM_HALF; }
+  function inBeamButton(wx, wy) {
+    var dx = wx - BEAM_X, dy = wy - BEAM_Y;
+    return dx * dx + dy * dy <= BEAM_R * BEAM_R;
+  }
+  // jet speed ramps 260 -> 460 over the 60s.
+  function speedAt(t) { return 260 + 200 * (t / 60); }
+  function cowInterval(t) { return Math.max(0.8, 1.5 - t * 0.008); }
+  function jetInterval(t) { return Math.max(1.3, 2.6 - t * 0.016); }
+  function steerVel(v, input, dt) {
+    return (v + STEER_ACCEL * input * dt) * Math.exp(-STEER_DAMP * dt);
+  }
+  return { W: W, H: H, GAME_TIME: GAME_TIME, MAX_HEARTS: MAX_HEARTS,
+    HUD_H: HUD_H, UFO_X0: UFO_X0, UFO_Y0: UFO_Y0, UFO_R: UFO_R, UFO_HIT_R: UFO_HIT_R,
+    GROUND_Y: GROUND_Y, COW_R: COW_R, COW_POINTS: COW_POINTS,
+    BEAM_HALF: BEAM_HALF, BEAM_TIME: BEAM_TIME, BEAM_CD: BEAM_CD,
+    LIFT_SPEED: LIFT_SPEED, FALL_SPEED: FALL_SPEED, JET_R: JET_R,
+    FLAWLESS_BONUS: FLAWLESS_BONUS, STEER_ACCEL: STEER_ACCEL,
+    STEER_DAMP: STEER_DAMP, INVULN_TIME: INVULN_TIME,
+    BEAM_X: BEAM_X, BEAM_Y: BEAM_Y, BEAM_R: BEAM_R,
+    clamp: clamp, makeState: makeState, comboForStreak: comboForStreak,
+    scorePoints: scorePoints, cowPoints: cowPoints,
+    isGoldenSpawn: isGoldenSpawn, circleHit: circleHit,
+    inBeamColumn: inBeamColumn, inBeamButton: inBeamButton,
+    speedAt: speedAt, cowInterval: cowInterval, jetInterval: jetInterval,
+    steerVel: steerVel };
+})();
+//LOGIC-END
+
+var L = UfoLogic;
+var canvas = document.getElementById("c");
+var ctx = canvas.getContext("2d");
+var vw = 0, vh = 0, dpr = 1, scale = 1, ox = 0, oy = 0;
+function resize() {
+  vw = window.innerWidth; vh = window.innerHeight;
+  dpr = Math.min(2, window.devicePixelRatio || 1);
+  canvas.width = vw * dpr; canvas.height = vh * dpr;
+  canvas.style.width = vw + "px"; canvas.style.height = vh + "px";
+  scale = Math.min(vw / L.W, vh / L.H);
+  ox = (vw - L.W * scale) / 2; oy = (vh - L.H * scale) / 2;
+}
+window.addEventListener("resize", resize);
+window.addEventListener("orientationchange", resize);
+resize();
+
+var AC = null, muted = false;
+try { muted = localStorage.getItem("neon_ufo_mute") === "1"; } catch (e) {}
+function ac() {
+  if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
+  if (AC && AC.state === "suspended") AC.resume();
+  return AC;
+}
+function tone(freq, dur, type, vol, slideTo) {
+  if (muted) return;
+  var a = ac(); if (!a) return;
+  var o = a.createOscillator(), g = a.createGain();
+  o.type = type || "sine"; o.frequency.setValueAtTime(freq, a.currentTime);
+  if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, a.currentTime + dur);
+  g.gain.setValueAtTime(vol || 0.12, a.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, a.currentTime + dur);
+  o.connect(g); g.connect(a.destination);
+  o.start(); o.stop(a.currentTime + dur);
+}
+function sfx(name) {
+  if (name === "cow") { tone(660, 0.12, "sine", 0.14, 990); }
+  else if (name === "golden") { tone(660, 0.1, "triangle", 0.14); setTimeout(function () { tone(880, 0.1, "triangle", 0.14); }, 70); setTimeout(function () { tone(1320, 0.16, "triangle", 0.14); }, 140); }
+  else if (name === "beam") { tone(180, 0.5, "sawtooth", 0.06, 720); }
+  else if (name === "escape") { tone(300, 0.3, "sine", 0.1, 140); }
+  else if (name === "hit") { tone(120, 0.25, "square", 0.16, 60); }
+  else if (name === "click") { tone(520, 0.07, "sine", 0.1); }
+  else if (name === "over") { tone(440, 0.15, "triangle", 0.12, 220); setTimeout(function () { tone(330, 0.2, "triangle", 0.12, 165); }, 150); }
+}
+function buzz(p) { try { if (navigator.vibrate) navigator.vibrate(p); } catch (e) {} }
+
+var S = L.makeState();
+try { S.best = parseInt(localStorage.getItem("neon_ufo_best") || "0", 10) || 0; } catch (e) {}
+var ufo = { x: L.UFO_X0, y: L.UFO_Y0, vx: 0, vy: 0, tx: L.UFO_X0, ty: L.UFO_Y0, tilt: 0 };
+var cows = [], jets = [], floats = [], parts = [];
+var stars = [];
+for (var si = 0; si < 70; si++) stars.push({ x: Math.random() * L.W, y: Math.random() * 560, r: Math.random() * 1.8 + 0.6, ph: Math.random() * 6.28 });
+var elapsed = 0, cowT = 0, jetT = 0, beamT = 0, beamCd = 0, invuln = 0, safeT = 0;
+var shake = 0, flash = 0, auto = false, steering = false, keys = {};
+var rimA = 0;
+
+function rand(a, b) { return a + Math.random() * (b - a); }
+function addFloat(x, y, txt, col) { floats.push({ x: x, y: y, txt: txt, col: col, t: 0 }); }
+function burst(x, y, col, n) {
+  for (var i = 0; i < n; i++) {
+    var a = Math.random() * Math.PI * 2, sp = rand(40, 180);
+    parts.push({ x: x, y: y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, t: 0, col: col });
+  }
+}
+function scoreEvent(base, golden) {
+  var pts = L.scorePoints(base, S.combo, golden);
+  S.score += pts; S.streak++; S.combo = L.comboForStreak(S.streak); S.scored++;
+  return pts;
+}
+function pulseBeam() {
+  if (S.screen !== "playing" || beamCd > 0 || beamT > 0) return false;
+  beamT = L.BEAM_TIME;
+  beamCd = L.BEAM_TIME + L.BEAM_CD;
+  sfx("beam");
+  return true;
+}
+function hurt(reason) {
+  if (invuln > 0 || S.screen !== "playing") return;
+  S.hearts--; S.streak = 0; S.combo = 1;
+  if (reason === "jet") S.jetHits++;
+  invuln = L.INVULN_TIME; shake = 10; flash = 0.45;
+  sfx("hit"); buzz([60, 40, 80]);
+  addFloat(ufo.x, ufo.y + 44, "JET!", "#ff5566");
+  if (S.hearts <= 0) endGame();
+}
+function endGame() {
+  S.screen = "over";
+  if (S.hearts === L.MAX_HEARTS) { S.score += L.FLAWLESS_BONUS; S.flawless = true; }
+  if (S.score > S.best) {
+    S.best = S.score;
+    try { localStorage.setItem("neon_ufo_best", String(S.best)); } catch (e) {}
+  }
+  sfx("over"); buzz(120);
+}
+function startGame() {
+  S = L.makeState();
+  try { S.best = parseInt(localStorage.getItem("neon_ufo_best") || "0", 10) || 0; } catch (e) {}
+  ufo.x = L.UFO_X0; ufo.y = L.UFO_Y0; ufo.vx = 0; ufo.vy = 0; ufo.tx = L.UFO_X0; ufo.ty = L.UFO_Y0;
+  cows = []; jets = []; floats = []; parts = [];
+  elapsed = 0; cowT = 0.6; jetT = 2.0; beamT = 0; beamCd = 0; invuln = 0; safeT = 0;
+  S.screen = "playing";
+  sfx("click"); buzz(20);
+}
+function spawnCow(x, y, dir, speed, golden) {
+  S.cowSpawns++;
+  var g = (golden === undefined) ? L.isGoldenSpawn(S.cowSpawns) : !!golden;
+  cows.push({ x: x, y: y, dir: dir, speed: speed, golden: g, lifted: false, ph: Math.random() * 6.28, leg: Math.random() * 6.28 });
+}
+function spawnJet(x, y, dir, speed) {
+  jets.push({ x: x, y: y, dir: dir, speed: speed, ph: Math.random() * 6.28 });
+}
+function update(dt) {
+  rimA += dt * 6;
+  for (var j = floats.length - 1; j >= 0; j--) {
+    floats[j].t += dt; floats[j].y -= 34 * dt;
+    if (floats[j].t > 1.1) floats.splice(j, 1);
+  }
+  for (var k = parts.length - 1; k >= 0; k--) {
+    var p = parts[k]; p.t += dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vx *= 0.98; p.vy *= 0.98;
+    if (p.t > 0.7) parts.splice(k, 1);
+  }
+  if (shake > 0) shake = Math.max(0, shake - dt * 26);
+  if (flash > 0) flash = Math.max(0, flash - dt * 1.6);
+  if (beamT > 0) beamT -= dt;
+  if (beamCd > 0) beamCd -= dt;
+  if (invuln > 0) invuln -= dt;
+  if (safeT > 0) safeT -= dt;
+  if (S.screen !== "playing") return;
+  elapsed += dt;
+  S.timeLeft = Math.max(0, L.GAME_TIME - elapsed);
+  if (S.timeLeft <= 0) { endGame(); return; }
+  var speed = L.speedAt(elapsed);
+  // --- autopilot ---
+  if (auto) {
+    var target = null, bestD = 1e9;
+    for (var ci = 0; ci < cows.length; ci++) {
+      var cc = cows[ci];
+      if (cc.lifted) continue;
+      var d = Math.abs(cc.x - ufo.x);
+      if (d < bestD) { bestD = d; target = cc; }
+    }
+    var tx = 240, ty = 280;
+    if (target) { tx = target.x + target.dir * target.speed * 0.9; ty = 280; }
+    // dodge jets flying at our altitude.
+    for (var ji = 0; ji < jets.length; ji++) {
+      var jj = jets[ji];
+      if (Math.abs(jj.x - ufo.x) < 220 && Math.abs(jj.y - ufo.y) < 60) {
+        ty = ufo.y + (jj.y < ufo.y ? 130 : -130);
+        tx = ufo.x;
+      }
+    }
+    // beam when lined up over a cow.
+    if (target && Math.abs(target.x - ufo.x) < 36 && beamCd <= 0 && beamT <= 0) pulseBeam();
+    ufo.tx = L.clamp(tx, 60, 420); ufo.ty = L.clamp(ty, 110, 620);
+  }
+  // --- steering: pointer target or keys ---
+  var ix = 0, iy = 0;
+  if (steering || auto) {
+    ix = L.clamp((ufo.tx - ufo.x) / 60, -1, 1);
+    iy = L.clamp((ufo.ty - ufo.y) / 60, -1, 1);
+  } else {
+    if (keys["ArrowLeft"] || keys["a"]) ix -= 1;
+    if (keys["ArrowRight"] || keys["d"]) ix += 1;
+    if (keys["ArrowUp"] || keys["w"]) iy -= 1;
+    if (keys["ArrowDown"] || keys["s"]) iy += 1;
+  }
+  ufo.vx = L.steerVel(ufo.vx, ix, dt);
+  ufo.vy = L.steerVel(ufo.vy, iy, dt);
+  ufo.x = L.clamp(ufo.x + ufo.vx * dt, 60, 420);
+  ufo.y = L.clamp(ufo.y + ufo.vy * dt, 110, 620);
+  ufo.tilt = L.clamp(ufo.vx * 0.0009, -0.22, 0.22);
+  // --- spawns (suspended while safeT) ---
+  if (safeT <= 0) {
+    cowT -= dt; jetT -= dt;
+    if (cowT <= 0 && cows.length < 9) {
+      cowT = L.cowInterval(elapsed);
+      var fromLeft = Math.random() < 0.5;
+      spawnCow(fromLeft ? -20 : L.W + 20, L.GROUND_Y, fromLeft ? 1 : -1, rand(20, 50));
+    }
+    if (jetT <= 0) {
+      jetT = L.jetInterval(elapsed);
+      var jFromLeft = Math.random() < 0.5;
+      spawnJet(jFromLeft ? -40 : L.W + 40, rand(150, 560), jFromLeft ? 1 : -1, speed * rand(0.9, 1.2));
+    }
+  }
+  // --- cows ---
+  var beamOn = beamT > 0;
+  for (var a = cows.length - 1; a >= 0; a--) {
+    var cw = cows[a];
+    if (cw.lifted) {
+      if (beamOn && L.inBeamColumn(ufo.x, cw.x)) {
+        cw.y -= L.LIFT_SPEED * dt;
+        if (cw.y <= ufo.y + 30) {
+          // abducted!
+          S.cows++;
+          var golden = cw.golden;
+          if (golden) S.goldenCows++;
+          var pts = scoreEvent(L.COW_POINTS, golden);
+          addFloat(cw.x, ufo.y + 44, "+" + pts, golden ? "#ffd94d" : "#ffffff");
+          burst(cw.x, ufo.y + 20, golden ? "#ffd94d" : "#b6ff5e", golden ? 16 : 8);
+          if (golden) { sfx("golden"); buzz(40); } else { sfx("cow"); buzz(12); }
+          cows.splice(a, 1);
+          continue;
+        }
+      } else {
+        // beam off or drifted out: falls back to the ground.
+        cw.y += L.FALL_SPEED * dt;
+        if (cw.y >= L.GROUND_Y) { cw.y = L.GROUND_Y; cw.lifted = false; }
+      }
+    } else {
+      cw.x += cw.dir * cw.speed * dt;
+      cw.leg += dt * 10;
+      if (beamOn && L.inBeamColumn(ufo.x, cw.x)) cw.lifted = true;
+      if (cw.x < -30 || cw.x > L.W + 30) {
+        // escaped off the far edge: combo resets.
+        S.cowEscapes++;
+        S.streak = 0; S.combo = 1;
+        addFloat(L.clamp(cw.x, 40, L.W - 40), L.GROUND_Y - 40, "ESCAPED!", "#ff9d5c");
+        sfx("escape");
+        cows.splice(a, 1);
+      }
+    }
+  }
+  // --- jets ---
+  for (var m = jets.length - 1; m >= 0; m--) {
+    var jt = jets[m];
+    jt.x += jt.dir * jt.speed * dt;
+    if (jt.x < -60 || jt.x > L.W + 60) { jets.splice(m, 1); continue; }
+    if (safeT <= 0 && invuln <= 0 && L.circleHit(ufo.x, ufo.y, L.UFO_HIT_R, jt.x, jt.y, L.JET_R)) {
+      jets.splice(m, 1);
+      burst(jt.x, jt.y, "#ff5566", 18);
+      hurt("jet");
+    }
+  }
+}
+
+function drawBackground() {
+  var g = ctx.createLinearGradient(0, 0, 0, L.H);
+  g.addColorStop(0, "#0a0618"); g.addColorStop(0.55, "#141033"); g.addColorStop(0.8, "#1c1440"); g.addColorStop(1, "#0a0618");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, L.W, L.H);
+  // twinkling stars.
+  ctx.save();
+  for (var i = 0; i < stars.length; i++) {
+    var st = stars[i];
+    ctx.globalAlpha = 0.35 + 0.65 * Math.abs(Math.sin(elapsed * 1.4 + st.ph));
+    ctx.fillStyle = "#cfe8ff";
+    ctx.beginPath(); ctx.arc(st.x, st.y, st.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+  drawMoon();
+  // distant hills.
+  ctx.save();
+  ctx.fillStyle = "#120b2a";
+  ctx.beginPath();
+  ctx.moveTo(0, 660);
+  ctx.quadraticCurveTo(120, 600, 240, 650);
+  ctx.quadraticCurveTo(360, 700, 480, 640);
+  ctx.lineTo(480, 800); ctx.lineTo(0, 800);
+  ctx.closePath(); ctx.fill();
+  ctx.restore();
+  // ground.
+  var gg = ctx.createLinearGradient(0, L.GROUND_Y - 30, 0, L.H);
+  gg.addColorStop(0, "#1d4a22"); gg.addColorStop(1, "#0d2a12");
+  ctx.fillStyle = gg; ctx.fillRect(0, L.GROUND_Y - 30, L.W, L.H - L.GROUND_Y + 30);
+  ctx.fillStyle = "#2ee66b";
+  ctx.fillRect(0, L.GROUND_Y - 30, L.W, 3);
+  // fence posts along the ground line.
+  ctx.save();
+  ctx.fillStyle = "#3a2a18";
+  for (var fx = 16; fx < L.W; fx += 64) ctx.fillRect(fx, L.GROUND_Y - 52, 6, 24);
+  ctx.fillStyle = "#54371f";
+  ctx.fillRect(0, L.GROUND_Y - 50, L.W, 4);
+  ctx.restore();
+}
+function drawMoon() {
+  ctx.save();
+  ctx.translate(400, 96);
+  var mg = ctx.createRadialGradient(0, 0, 4, 0, 0, 52);
+  mg.addColorStop(0, "rgba(255,244,200,0.5)"); mg.addColorStop(1, "rgba(255,244,200,0)");
+  ctx.fillStyle = mg;
+  ctx.beginPath(); ctx.arc(0, 0, 52, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#fff3c4";
+  ctx.beginPath(); ctx.arc(0, 0, 26, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "rgba(220,200,140,0.7)";
+  ctx.beginPath(); ctx.arc(-8, -6, 5, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(9, 8, 4, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+function drawCow(cw) {
+  ctx.save();
+  ctx.translate(cw.x, cw.y);
+  if (cw.dir < 0) ctx.scale(-1, 1);
+  var body = cw.golden ? "#ffd94d" : "#f4f6ff";
+  var spot = cw.golden ? "#e8a91c" : "#222233";
+  // legs (walking bob).
+  ctx.strokeStyle = cw.golden ? "#c98f1b" : "#d8dce8"; ctx.lineWidth = 4;
+  var lp = Math.sin(cw.leg) * 3;
+  ctx.beginPath();
+  ctx.moveTo(-10, 6); ctx.lineTo(-10 + lp, 16);
+  ctx.moveTo(10, 6); ctx.lineTo(10 - lp, 16);
+  ctx.stroke();
+  // body.
+  var bg = ctx.createLinearGradient(0, -16, 0, 10);
+  bg.addColorStop(0, cw.golden ? "#ffe98a" : "#ffffff");
+  bg.addColorStop(1, body);
+  ctx.fillStyle = bg;
+  ctx.beginPath(); ctx.ellipse(0, -4, 17, 12, 0, 0, Math.PI * 2); ctx.fill();
+  if (!cw.golden) {
+    ctx.fillStyle = spot;
+    ctx.beginPath(); ctx.ellipse(-6, -8, 5, 3.5, 0.4, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(6, 0, 4, 3, -0.3, 0, Math.PI * 2); ctx.fill();
+  }
+  // head.
+  ctx.fillStyle = body;
+  ctx.beginPath(); ctx.arc(17, -12, 8, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = cw.golden ? "#ffb84d" : "#f9c8d8";
+  ctx.beginPath(); ctx.ellipse(21, -9, 5, 4, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#222233";
+  ctx.beginPath(); ctx.arc(19, -14, 1.4, 0, Math.PI * 2); ctx.fill();
+  // horns.
+  ctx.strokeStyle = "#ffe9a8"; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(13, -19); ctx.lineTo(11, -23); ctx.moveTo(20, -19); ctx.lineTo(22, -23); ctx.stroke();
+  // tail.
+  ctx.strokeStyle = body; ctx.lineWidth = 2.5;
+  ctx.beginPath(); ctx.moveTo(-16, -6); ctx.quadraticCurveTo(-22, 0, -19, 6 + Math.sin(elapsed * 3 + cw.ph) * 3); ctx.stroke();
+  if (cw.golden) {
+    ctx.fillStyle = "#fff3c4";
+    ctx.beginPath(); ctx.arc(0, -26, 2.5, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(10, -20, 2, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+}
+function drawJet(jt) {
+  ctx.save();
+  ctx.translate(jt.x, jt.y);
+  if (jt.dir < 0) ctx.scale(-1, 1);
+  // contrail.
+  ctx.strokeStyle = "rgba(255,120,120,0.5)"; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(-20, 0); ctx.lineTo(-52, 0); ctx.stroke();
+  // glow.
+  var g = ctx.createRadialGradient(0, 0, 2, 0, 0, 34);
+  g.addColorStop(0, "rgba(255,60,80,0.45)"); g.addColorStop(1, "rgba(255,60,80,0)");
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(0, 0, 34, 0, Math.PI * 2); ctx.fill();
+  // delta body.
+  var jg = ctx.createLinearGradient(-20, 0, 22, 0);
+  jg.addColorStop(0, "#5a6274"); jg.addColorStop(1, "#c8d2e8");
+  ctx.fillStyle = jg;
+  ctx.beginPath();
+  ctx.moveTo(24, 0); ctx.lineTo(2, -8); ctx.lineTo(-16, -14); ctx.lineTo(-12, 0);
+  ctx.lineTo(-16, 14); ctx.lineTo(2, 8);
+  ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = "#ff5566"; ctx.lineWidth = 1.5; ctx.stroke();
+  // cockpit.
+  ctx.fillStyle = "#ff5566";
+  ctx.beginPath(); ctx.arc(10, -2, 3, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+function drawBeam() {
+  if (beamT <= 0) return;
+  ctx.save();
+  var topW = 16, botW = L.BEAM_HALF + 6;
+  var g = ctx.createLinearGradient(0, ufo.y + 10, 0, L.GROUND_Y);
+  g.addColorStop(0, "rgba(120,255,170,0.55)");
+  g.addColorStop(0.7, "rgba(120,255,170,0.22)");
+  g.addColorStop(1, "rgba(120,255,170,0.08)");
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.moveTo(ufo.x - topW, ufo.y + 10);
+  ctx.lineTo(ufo.x + topW, ufo.y + 10);
+  ctx.lineTo(ufo.x + botW, L.GROUND_Y);
+  ctx.lineTo(ufo.x - botW, L.GROUND_Y);
+  ctx.closePath(); ctx.fill();
+  // beam edge lines.
+  ctx.strokeStyle = "rgba(180,255,210,0.7)"; ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(ufo.x - topW, ufo.y + 10); ctx.lineTo(ufo.x - botW, L.GROUND_Y);
+  ctx.moveTo(ufo.x + topW, ufo.y + 10); ctx.lineTo(ufo.x + botW, L.GROUND_Y);
+  ctx.stroke();
+  ctx.restore();
+}
+function drawUfo() {
+  if (S.screen !== "playing") return;
+  if (invuln > 0 && Math.floor(elapsed * 14) % 2 === 0 && S.screen === "playing") return;
+  ctx.save();
+  ctx.translate(ufo.x, ufo.y);
+  ctx.rotate(ufo.tilt);
+  // glow.
+  var g = ctx.createRadialGradient(0, 0, 4, 0, 0, 52);
+  g.addColorStop(0, "rgba(190,80,255,0.4)"); g.addColorStop(1, "rgba(190,80,255,0)");
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(0, 0, 52, 0, Math.PI * 2); ctx.fill();
+  // dome.
+  var dg = ctx.createLinearGradient(0, -26, 0, 0);
+  dg.addColorStop(0, "rgba(190,240,255,0.95)"); dg.addColorStop(1, "rgba(90,180,255,0.55)");
+  ctx.fillStyle = dg;
+  ctx.beginPath(); ctx.arc(0, -2, 16, Math.PI, 0); ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = "#cfeeff"; ctx.lineWidth = 1.5; ctx.stroke();
+  // little pilot eye inside the dome.
+  ctx.fillStyle = "#123";
+  ctx.beginPath(); ctx.arc(0, -12, 3.5, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#7fe7ff";
+  ctx.beginPath(); ctx.arc(1, -13, 1.4, 0, Math.PI * 2); ctx.fill();
+  // disc.
+  var sg = ctx.createLinearGradient(0, -10, 0, 12);
+  sg.addColorStop(0, "#c96bff"); sg.addColorStop(0.5, "#7b2ff7"); sg.addColorStop(1, "#3d0f8c");
+  ctx.fillStyle = sg;
+  ctx.beginPath(); ctx.ellipse(0, 2, 34, 11, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = "#e9b6ff"; ctx.lineWidth = 2; ctx.stroke();
+  // rim lights (blinking around the disc).
+  for (var i = 0; i < 5; i++) {
+    var lx = -24 + i * 12;
+    var on = Math.sin(rimA * 2 + i * 1.7) > 0;
+    ctx.fillStyle = on ? "#ffe98a" : "#5a3a7a";
+    ctx.beginPath(); ctx.arc(lx, 6, 3, 0, Math.PI * 2); ctx.fill();
+  }
+  // bottom beam light.
+  ctx.fillStyle = beamT > 0 ? "#b6ff5e" : "#7fe7ff";
+  ctx.beginPath(); ctx.arc(0, 12, 4, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+function drawFloats() {
+  ctx.save();
+  ctx.textAlign = "center"; ctx.font = "bold 22px 'Segoe UI',system-ui,sans-serif";
+  for (var i = 0; i < floats.length; i++) {
+    var f = floats[i];
+    ctx.globalAlpha = 1 - f.t / 1.1;
+    ctx.fillStyle = f.col;
+    ctx.fillText(f.txt, f.x, f.y);
+  }
+  ctx.restore();
+}
+function drawParts() {
+  ctx.save();
+  for (var i = 0; i < parts.length; i++) {
+    var p = parts[i];
+    ctx.globalAlpha = 1 - p.t / 0.7;
+    ctx.fillStyle = p.col;
+    ctx.beginPath(); ctx.arc(p.x, p.y, 4 - p.t * 3, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+}
+function drawBeamButton() {
+  if (S.screen !== "playing") return;
+  ctx.save();
+  ctx.translate(L.BEAM_X, L.BEAM_Y);
+  var ready = beamCd <= 0;
+  var g = ctx.createRadialGradient(0, 0, 4, 0, 0, L.BEAM_R);
+  if (ready) {
+    g.addColorStop(0, "rgba(120,255,170,0.6)"); g.addColorStop(1, "rgba(40,200,110,0.15)");
+  } else {
+    g.addColorStop(0, "rgba(120,140,140,0.4)"); g.addColorStop(1, "rgba(80,90,90,0.1)");
+  }
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(0, 0, L.BEAM_R, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = ready ? "#7dffab" : "#6a7a7a"; ctx.lineWidth = 2.5; ctx.stroke();
+  ctx.fillStyle = ready ? "#eafff2" : "#9aa8a8"; ctx.font = "bold 16px 'Segoe UI',system-ui,sans-serif";
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillText("BEAM", 0, 1);
+  ctx.restore();
+}
+function drawHUD() {
+  ctx.save();
+  ctx.fillStyle = "rgba(10,6,24,0.72)";
+  ctx.fillRect(0, 0, L.W, L.HUD_H);
+  ctx.fillStyle = "#be50ff";
+  ctx.fillRect(0, L.HUD_H - 2, L.W, 2);
+  ctx.textBaseline = "alphabetic";
+  ctx.fillStyle = "#ffffff"; ctx.font = "bold 26px 'Segoe UI',system-ui,sans-serif";
+  ctx.textAlign = "left"; ctx.fillText("SCORE " + S.score, 14, 34);
+  ctx.textAlign = "center";
+  ctx.fillStyle = S.combo > 1 ? "#ffd94d" : "#b6ff5e";
+  ctx.fillText("x" + S.combo, L.W / 2, 34);
+  ctx.textAlign = "right";
+  ctx.fillStyle = S.timeLeft <= 10 ? "#ff5566" : "#ffffff";
+  ctx.fillText(Math.ceil(S.timeLeft) + "s", L.W - 14, 34);
+  // hearts
+  ctx.textAlign = "left"; ctx.font = "22px 'Segoe UI',system-ui,sans-serif";
+  var hearts = "";
+  for (var i = 0; i < L.MAX_HEARTS; i++) hearts += i < S.hearts ? "❤" : "♡";
+  ctx.fillStyle = "#ff5566"; ctx.fillText(hearts, 14, 64);
+  ctx.textAlign = "right"; ctx.fillStyle = "#b6ff5e"; ctx.font = "15px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("BEST " + S.best, L.W - 14, 64);
+  ctx.restore();
+}
+function drawTitle() {
+  ctx.save();
+  ctx.fillStyle = "rgba(10,6,24,0.78)";
+  ctx.fillRect(0, 0, L.W, L.H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#be50ff"; ctx.font = "bold 62px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("NEON UFO", L.W / 2, 250);
+  ctx.fillStyle = "#b6ff5e"; ctx.font = "bold 22px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("60 seconds of close encounters", L.W / 2, 292);
+  ctx.fillStyle = "#ffffff"; ctx.font = "19px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("Drag to fly your UFO", L.W / 2, 360);
+  ctx.fillText("Tap BEAM (or Space) to abduct cows", L.W / 2, 390);
+  ctx.fillText("Cows 100 x combo · golden cows 5x", L.W / 2, 420);
+  ctx.fillText("Jets cost a heart · cows that escape reset combo", L.W / 2, 450);
+  ctx.fillStyle = "#ffd94d"; ctx.font = "bold 26px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("TAP TO FLY", L.W / 2, 530);
+  if (S.best > 0) {
+    ctx.fillStyle = "#b6ff5e"; ctx.font = "18px 'Segoe UI',system-ui,sans-serif";
+    ctx.fillText("BEST " + S.best, L.W / 2, 580);
+  }
+  ctx.restore();
+}
+function drawOver() {
+  ctx.save();
+  ctx.fillStyle = "rgba(10,6,24,0.82)";
+  ctx.fillRect(0, 0, L.W, L.H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#be50ff"; ctx.font = "bold 48px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("FLYBY OVER", L.W / 2, 280);
+  ctx.fillStyle = "#ffffff"; ctx.font = "bold 34px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("SCORE " + S.score, L.W / 2, 350);
+  ctx.fillStyle = "#b6ff5e"; ctx.font = "20px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("BEST " + S.best + "  ·  COWS " + S.cows + "  ·  JETS HIT " + S.jetHits, L.W / 2, 392);
+  if (S.flawless) {
+    ctx.fillStyle = "#ffd94d"; ctx.font = "bold 22px 'Segoe UI',system-ui,sans-serif";
+    ctx.fillText("FLAWLESS +500 — not a scratch!", L.W / 2, 432);
+  }
+  ctx.fillStyle = "#ffd94d"; ctx.font = "bold 26px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("TAP TO FLY AGAIN", L.W / 2, 510);
+  ctx.restore();
+}
+function draw() {
+  ctx.setTransform(dpr * scale, 0, 0, dpr * scale, dpr * ox, dpr * oy);
+  if (shake > 0) ctx.translate(rand(-shake, shake), rand(-shake, shake));
+  drawBackground();
+  var i;
+  for (i = 0; i < cows.length; i++) drawCow(cows[i]);
+  for (i = 0; i < jets.length; i++) drawJet(jets[i]);
+  drawBeam();
+  drawUfo();
+  drawParts();
+  drawFloats();
+  drawBeamButton();
+  drawHUD();
+  if (S.screen === "title") drawTitle();
+  if (S.screen === "over") drawOver();
+  if (flash > 0) {
+    ctx.fillStyle = "rgba(255,60,80," + (flash * 0.4).toFixed(3) + ")";
+    ctx.fillRect(0, 0, L.W, L.H);
+  }
+}
+
+// ---- input ----
+function toWorld(cx, cy) {
+  var r = canvas.getBoundingClientRect();
+  return { x: (cx - r.left - ox) / scale, y: (cy - r.top - oy) / scale };
+}
+function onDown(cx, cy) {
+  var w = toWorld(cx, cy);
+  if (S.screen === "title" || S.screen === "over") { startGame(); return; }
+  if (L.inBeamButton(w.x, w.y)) { pulseBeam(); return; }
+  steering = true; ufo.tx = L.clamp(w.x, 60, 420); ufo.ty = L.clamp(w.y, 110, 620);
+}
+function onMove(cx, cy) {
+  if (!steering) return;
+  var w = toWorld(cx, cy);
+  ufo.tx = L.clamp(w.x, 60, 420); ufo.ty = L.clamp(w.y, 110, 620);
+}
+function onUp() { steering = false; }
+canvas.addEventListener("pointerdown", function (e) { e.preventDefault(); onDown(e.clientX, e.clientY); });
+canvas.addEventListener("pointermove", function (e) { onMove(e.clientX, e.clientY); });
+canvas.addEventListener("pointerup", onUp);
+canvas.addEventListener("pointercancel", onUp);
+window.addEventListener("keydown", function (e) {
+  keys[e.key] = true;
+  if (e.key === " ") { e.preventDefault(); if (S.screen === "playing") pulseBeam(); else startGame(); }
+  if (e.key === "Enter" && S.screen !== "playing") startGame();
+  if (e.key === "m" || e.key === "M") {
+    muted = !muted;
+    try { localStorage.setItem("neon_ufo_mute", muted ? "1" : "0"); } catch (err) {}
+  }
+});
+window.addEventListener("keyup", function (e) { keys[e.key] = false; });
+
+// ---- debug hooks for automated checks ----
+window.__ufoState = S;
+window.__ufoDebug = {
+  state: function () {
+    return { screen: S.screen, score: S.score, best: S.best, combo: S.combo,
+      streak: S.streak, cows: S.cows, goldenCows: S.goldenCows,
+      cowSpawns: S.cowSpawns, cowEscapes: S.cowEscapes, jetHits: S.jetHits,
+      hearts: S.hearts, timeLeft: S.timeLeft,
+      ufo: { x: Math.round(ufo.x), y: Math.round(ufo.y) },
+      cowCount: cows.length, hasCow: cows.length > 0,
+      hasJet: jets.length > 0, beamT: Math.round(beamT * 100) / 100,
+      beamCd: Math.round(beamCd * 100) / 100,
+      beamReady: beamCd <= 0 && beamT <= 0 };
+  },
+  setAuto: function (b) { auto = !!b; if (auto && S.screen === "title") startGame(); },
+  parkUfo: function () { safeT = 4; ufo.vx = 0; ufo.vy = 0; ufo.x = 240; ufo.y = 240; ufo.tx = 240; ufo.ty = 240; },
+  debugCow: function () {
+    var snap = this.state();
+    cows = [];
+    for (var i = jets.length - 1; i >= 0; i--) if (Math.abs(jets[i].x - ufo.x) < 220) jets.splice(i, 1);
+    safeT = 4; invuln = 0; beamCd = 0; beamT = 0;
+    spawnCow(ufo.x, L.GROUND_Y, 1, 0, false);
+    pulseBeam();
+    return snap;
+  },
+  debugGoldenCow: function () {
+    var snap = this.state();
+    cows = [];
+    for (var i = jets.length - 1; i >= 0; i--) if (Math.abs(jets[i].x - ufo.x) < 220) jets.splice(i, 1);
+    safeT = 4; invuln = 0; beamCd = 0; beamT = 0;
+    spawnCow(ufo.x, L.GROUND_Y, 1, 0, true);
+    pulseBeam();
+    return snap;
+  },
+  debugBeamMiss: function () {
+    var snap = this.state();
+    for (var i = cows.length - 1; i >= 0; i--) if (Math.abs(cows[i].x - ufo.x) < 120) cows.splice(i, 1);
+    safeT = 4; invuln = 0; beamCd = 0; beamT = 0;
+    pulseBeam();
+    return snap;
+  },
+  debugJet: function () {
+    var snap = this.state();
+    jets = [];
+    safeT = 0; invuln = 0;
+    spawnJet(ufo.x, ufo.y, 1, 300);
+    return snap;
+  }
+};
+
+// ---- main loop ----
+var last = 0;
+function frame(ts) {
+  var dt = Math.min(0.05, (ts - last) / 1000 || 0.016);
+  last = ts;
+  update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+if (window.location.search.indexOf("auto=1") !== -1) {
+  auto = true;
+  startGame();
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
