@@ -1,0 +1,763 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Neon Snowball — Day 69</title>
+<meta name="description" content="Neon Snowball — 60 seconds of snowball warfare! Drag to slide your thrower, tap THROW to lob snowballs at drifting snowmen and penguins for 100 x combo, chain 4 hits to raise it to x5, golden snowmen pay 5x. Dodge the snowballs they throw back!">
+<script data-goatcounter="https://raymartin.goatcounter.com/count" async src="//gc.zgo.at/count.js"></script>
+<style>
+html,body{overflow:hidden;position:fixed;width:100%;overscroll-behavior:none}
+html,body{height:100%;margin:0;padding:0;background:#0a0618;touch-action:none;-webkit-user-select:none;user-select:none;font-family:'Segoe UI',system-ui,sans-serif}
+#c{position:fixed;inset:0;display:block;touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+/* Neon Snowball — Day 69. A 60-second snowball fight.
+   Drag (or arrow keys) to slide your thrower along the bottom; tap THROW
+   (or Space) to lob a snowball in an arc at the drifting snowmen and
+   penguins. Snowmen pay 100 x combo, penguins 150 x combo; every 6th
+   target spawned is GOLDEN (5x). Chain 4 hits to raise the combo x1->x5.
+   Snowmen lob snowballs back at you — a hit costs a heart (3 hearts) and
+   resets the combo. Speed ramps over the 60s. Flawless (no hearts lost)
+   +500. Best score persisted. */
+if (typeof document !== "undefined") {
+  document.addEventListener("touchmove", function (e) { e.preventDefault(); }, { passive: false });
+}
+
+//LOGIC-START
+var SnowLogic = (function () {
+  var W = 480, H = 800;
+  var GAME_TIME = 60, MAX_HEARTS = 3;
+  var HUD_H = 76;
+  var PLAYER_Y = 700, PLAYER_R = 18, PLAYER_X0 = 240, PLAYER_MIN = 40, PLAYER_MAX = 440;
+  var THROW_X = 412, THROW_Y = 712, THROW_R = 42, THROW_CD = 0.45;
+  var BALL_VY = -780, GRAV = 650, BALL_R = 10;
+  var SNOWMAN_R = 20, SNOWMAN_POINTS = 100;
+  var PENGUIN_R = 14, PENGUIN_POINTS = 150;
+  var ENEMY_FLIGHT = 0.95, ENEMY_R = 9;
+  var FLAWLESS_BONUS = 500;
+  var STEER_ACCEL = 2400, STEER_DAMP = 4.0;
+  var INVULN_TIME = 1.2;
+
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  function makeState() {
+    return { screen: "title", score: 0, best: 0, combo: 1, streak: 0,
+      scored: 0, hits: 0, goldenHits: 0, targetSpawns: 0, incomingHits: 0,
+      hearts: MAX_HEARTS, timeLeft: GAME_TIME,
+      flawless: false };
+  }
+  // combo: +1 every 4 consecutive scoring events, capped at x5.
+  function comboForStreak(streak) {
+    var c = 1 + Math.floor(streak / 4);
+    return c > 5 ? 5 : c;
+  }
+  function scorePoints(base, combo, golden) {
+    return base * combo * (golden ? 5 : 1);
+  }
+  function targetPoints(kind, combo, golden) {
+    var base = kind === "penguin" ? PENGUIN_POINTS : SNOWMAN_POINTS;
+    return scorePoints(base, combo, golden);
+  }
+  // every 6th target spawned is golden (visibly gold, pays 5x).
+  function isGoldenSpawn(n) { return n > 0 && n % 6 === 0; }
+  function circleHit(x1, y1, r1, x2, y2, r2) {
+    var dx = x2 - x1, dy = y2 - y1, rr = r1 + r2;
+    return dx * dx + dy * dy < rr * rr;
+  }
+  // THROW button: centre + radius 42.
+  function inThrowButton(wx, wy) {
+    var dx = wx - THROW_X, dy = wy - THROW_Y;
+    return dx * dx + dy * dy <= THROW_R * THROW_R;
+  }
+  // target drift speed ramps 40 -> 90 over the 60s.
+  function speedAt(t) { return 40 + 50 * (t / 60); }
+  function targetInterval(t) { return Math.max(0.7, 1.3 - t * 0.008); }
+  function enemyInterval(t) { return Math.max(1.7, 2.8 - t * 0.016); }
+  // aimed lob: velocity from (sx,sy) to land at (px,py) after `flight`
+  // seconds under gravity GRAV.
+  function lobVelocity(sx, sy, px, py, flight) {
+    var vx = (px - sx) / flight;
+    var vy = (py - sy - 0.5 * GRAV * flight * flight) / flight;
+    return { vx: vx, vy: vy };
+  }
+  function steerVel(v, input, dt) {
+    return (v + STEER_ACCEL * input * dt) * Math.exp(-STEER_DAMP * dt);
+  }
+  return { W: W, H: H, GAME_TIME: GAME_TIME, MAX_HEARTS: MAX_HEARTS,
+    HUD_H: HUD_H, PLAYER_Y: PLAYER_Y, PLAYER_R: PLAYER_R, PLAYER_X0: PLAYER_X0,
+    PLAYER_MIN: PLAYER_MIN, PLAYER_MAX: PLAYER_MAX,
+    THROW_X: THROW_X, THROW_Y: THROW_Y, THROW_R: THROW_R, THROW_CD: THROW_CD,
+    BALL_VY: BALL_VY, GRAV: GRAV, BALL_R: BALL_R,
+    SNOWMAN_R: SNOWMAN_R, SNOWMAN_POINTS: SNOWMAN_POINTS,
+    PENGUIN_R: PENGUIN_R, PENGUIN_POINTS: PENGUIN_POINTS,
+    ENEMY_FLIGHT: ENEMY_FLIGHT, ENEMY_R: ENEMY_R,
+    FLAWLESS_BONUS: FLAWLESS_BONUS, STEER_ACCEL: STEER_ACCEL,
+    STEER_DAMP: STEER_DAMP, INVULN_TIME: INVULN_TIME,
+    clamp: clamp, makeState: makeState, comboForStreak: comboForStreak,
+    scorePoints: scorePoints, targetPoints: targetPoints,
+    isGoldenSpawn: isGoldenSpawn, circleHit: circleHit,
+    inThrowButton: inThrowButton,
+    speedAt: speedAt, targetInterval: targetInterval, enemyInterval: enemyInterval,
+    lobVelocity: lobVelocity, steerVel: steerVel };
+})();
+//LOGIC-END
+
+var L = SnowLogic;
+var canvas = document.getElementById("c");
+var ctx = canvas.getContext("2d");
+var vw = 0, vh = 0, dpr = 1, scale = 1, ox = 0, oy = 0;
+function resize() {
+  vw = window.innerWidth; vh = window.innerHeight;
+  dpr = Math.min(2, window.devicePixelRatio || 1);
+  canvas.width = vw * dpr; canvas.height = vh * dpr;
+  canvas.style.width = vw + "px"; canvas.style.height = vh + "px";
+  scale = Math.min(vw / L.W, vh / L.H);
+  ox = (vw - L.W * scale) / 2; oy = (vh - L.H * scale) / 2;
+}
+window.addEventListener("resize", resize);
+window.addEventListener("orientationchange", resize);
+resize();
+
+var AC = null, muted = false;
+try { muted = localStorage.getItem("neon_snowball_mute") === "1"; } catch (e) {}
+function ac() {
+  if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
+  if (AC && AC.state === "suspended") AC.resume();
+  return AC;
+}
+function tone(freq, dur, type, vol, slideTo) {
+  if (muted) return;
+  var a = ac(); if (!a) return;
+  var o = a.createOscillator(), g = a.createGain();
+  o.type = type || "sine"; o.frequency.setValueAtTime(freq, a.currentTime);
+  if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, a.currentTime + dur);
+  g.gain.setValueAtTime(vol || 0.12, a.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, a.currentTime + dur);
+  o.connect(g); g.connect(a.destination);
+  o.start(); o.stop(a.currentTime + dur);
+}
+function sfx(name) {
+  if (name === "throw") { tone(420, 0.18, "sine", 0.1, 900); }
+  else if (name === "hit") { tone(300, 0.12, "triangle", 0.16, 90); }
+  else if (name === "golden") { tone(660, 0.1, "triangle", 0.14); setTimeout(function () { tone(880, 0.1, "triangle", 0.14); }, 70); setTimeout(function () { tone(1320, 0.16, "triangle", 0.14); }, 140); }
+  else if (name === "hurt") { tone(140, 0.25, "square", 0.16, 60); }
+  else if (name === "click") { tone(520, 0.07, "sine", 0.1); }
+  else if (name === "over") { tone(440, 0.15, "triangle", 0.12, 220); setTimeout(function () { tone(330, 0.2, "triangle", 0.12, 165); }, 150); }
+}
+function buzz(p) { try { if (navigator.vibrate) navigator.vibrate(p); } catch (e) {} }
+
+var S = L.makeState();
+try { S.best = parseInt(localStorage.getItem("neon_snowball_best") || "0", 10) || 0; } catch (e) {}
+var player = { x: L.PLAYER_X0, vx: 0, tx: L.PLAYER_X0 };
+var targets = [], balls = [], incoming = [], floats = [], parts = [];
+var flakes = [];
+for (var fi = 0; fi < 60; fi++) flakes.push({ x: Math.random() * L.W, y: Math.random() * L.H, r: Math.random() * 2 + 0.8, sp: Math.random() * 22 + 8, ph: Math.random() * 6.28 });
+var elapsed = 0, targetT = 0, enemyT = 0, throwCd = 0, invuln = 0, safeT = 0;
+var shake = 0, flash = 0, auto = false, steering = false, keys = {};
+
+function rand(a, b) { return a + Math.random() * (b - a); }
+function addFloat(x, y, txt, col) { floats.push({ x: x, y: y, txt: txt, col: col, t: 0 }); }
+function burst(x, y, col, n) {
+  for (var i = 0; i < n; i++) {
+    var a = Math.random() * Math.PI * 2, sp = rand(40, 180);
+    parts.push({ x: x, y: y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, t: 0, col: col });
+  }
+}
+function scoreEvent(base, golden) {
+  var pts = L.scorePoints(base, S.combo, golden);
+  S.score += pts; S.streak++; S.combo = L.comboForStreak(S.streak); S.scored++;
+  return pts;
+}
+function throwBall() {
+  if (S.screen !== "playing" || throwCd > 0) return false;
+  throwCd = L.THROW_CD;
+  balls.push({ x: player.x, y: L.PLAYER_Y - 34, vx: 0, vy: L.BALL_VY, t: 0 });
+  sfx("throw");
+  return true;
+}
+function hurt(reason) {
+  if (invuln > 0 || S.screen !== "playing") return;
+  S.hearts--; S.streak = 0; S.combo = 1;
+  if (reason === "incoming") S.incomingHits++;
+  invuln = L.INVULN_TIME; shake = 10; flash = 0.45;
+  sfx("hurt"); buzz([60, 40, 80]);
+  addFloat(player.x, L.PLAYER_Y - 44, "SPLAT!", "#ff5566");
+  if (S.hearts <= 0) endGame();
+}
+function endGame() {
+  S.screen = "over";
+  if (S.hearts === L.MAX_HEARTS) { S.score += L.FLAWLESS_BONUS; S.flawless = true; }
+  if (S.score > S.best) {
+    S.best = S.score;
+    try { localStorage.setItem("neon_snowball_best", String(S.best)); } catch (e) {}
+  }
+  sfx("over"); buzz(120);
+}
+function startGame() {
+  S = L.makeState();
+  try { S.best = parseInt(localStorage.getItem("neon_snowball_best") || "0", 10) || 0; } catch (e) {}
+  player.x = L.PLAYER_X0; player.vx = 0; player.tx = L.PLAYER_X0;
+  targets = []; balls = []; incoming = []; floats = []; parts = [];
+  elapsed = 0; targetT = 0.6; enemyT = 2.2; throwCd = 0; invuln = 0; safeT = 0;
+  S.screen = "playing";
+  sfx("click"); buzz(20);
+}
+function spawnTarget(x, y, dir, speed, kind, golden) {
+  S.targetSpawns++;
+  var g = (golden === undefined) ? L.isGoldenSpawn(S.targetSpawns) : !!golden;
+  var k = kind || (Math.random() < 0.3 ? "penguin" : "snowman");
+  var r = k === "penguin" ? L.PENGUIN_R : L.SNOWMAN_R;
+  targets.push({ x: x, y: y, dir: dir, speed: speed, kind: k, golden: g, r: r, ph: Math.random() * 6.28 });
+}
+function spawnIncoming(from) {
+  var v = L.lobVelocity(from.x, from.y, player.x, L.PLAYER_Y, L.ENEMY_FLIGHT);
+  incoming.push({ x: from.x, y: from.y, vx: v.vx, vy: v.vy, t: 0 });
+}
+function update(dt) {
+  for (var j = floats.length - 1; j >= 0; j--) {
+    floats[j].t += dt; floats[j].y -= 34 * dt;
+    if (floats[j].t > 1.1) floats.splice(j, 1);
+  }
+  for (var k = parts.length - 1; k >= 0; k--) {
+    var p = parts[k]; p.t += dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vx *= 0.98; p.vy *= 0.98;
+    if (p.t > 0.7) parts.splice(k, 1);
+  }
+  for (var f = 0; f < flakes.length; f++) {
+    var fl = flakes[f];
+    fl.y += fl.sp * dt; fl.x += Math.sin(elapsed * 1.2 + fl.ph) * 12 * dt;
+    if (fl.y > L.H + 4) { fl.y = -4; fl.x = Math.random() * L.W; }
+  }
+  if (shake > 0) shake = Math.max(0, shake - dt * 26);
+  if (flash > 0) flash = Math.max(0, flash - dt * 1.6);
+  if (throwCd > 0) throwCd -= dt;
+  if (invuln > 0) invuln -= dt;
+  if (safeT > 0) safeT -= dt;
+  if (S.screen !== "playing") return;
+  elapsed += dt;
+  S.timeLeft = Math.max(0, L.GAME_TIME - elapsed);
+  if (S.timeLeft <= 0) { endGame(); return; }
+  var speed = L.speedAt(elapsed);
+  // --- autopilot ---
+  if (auto) {
+    var target = null, bestD = 1e9;
+    for (var ci = 0; ci < targets.length; ci++) {
+      var tc = targets[ci];
+      var d = Math.abs(tc.x - player.x);
+      if (d < bestD) { bestD = d; target = tc; }
+    }
+    var tx = 240;
+    if (target) {
+      // lead the target: it drifts while the ball flies up.
+      var flight = (L.PLAYER_Y - 34 - target.y) / 620;
+      tx = target.x + target.dir * target.speed * Math.max(0.2, flight);
+    }
+    // dodge incoming snowballs: predict each ball's landing x on the
+    // player's lane and step clear of it while there is still time.
+    for (var ii = 0; ii < incoming.length; ii++) {
+      var ib = incoming[ii];
+      var qa = 0.5 * L.GRAV, qb = ib.vy, qc = ib.y - L.PLAYER_Y;
+      var disc = qb * qb - 4 * qa * qc;
+      if (disc < 0) continue;
+      var tHit = (-qb + Math.sqrt(disc)) / (2 * qa);
+      if (tHit < 0 || tHit > 1.2) continue;
+      var landX = ib.x + ib.vx * tHit;
+      if (Math.abs(landX - player.x) < 60) {
+        // step toward the middle of the field — dodging outward at an edge
+        // just clamps back onto the landing spot.
+        tx = L.clamp(landX + (landX > L.W / 2 ? -110 : 110), L.PLAYER_MIN, L.PLAYER_MAX);
+      }
+    }
+    player.tx = L.clamp(tx, L.PLAYER_MIN, L.PLAYER_MAX);
+    if (target && Math.abs(target.x - player.x) < 24 && throwCd <= 0) throwBall();
+  }
+  // --- steering: pointer target or keys ---
+  var ix = 0;
+  if (steering || auto) {
+    ix = L.clamp((player.tx - player.x) / 60, -1, 1);
+  } else {
+    if (keys["ArrowLeft"] || keys["a"]) ix -= 1;
+    if (keys["ArrowRight"] || keys["d"]) ix += 1;
+  }
+  player.vx = L.steerVel(player.vx, ix, dt);
+  player.x = L.clamp(player.x + player.vx * dt, L.PLAYER_MIN, L.PLAYER_MAX);
+  // --- spawns (suspended while safeT) ---
+  if (safeT <= 0) {
+    targetT -= dt; enemyT -= dt;
+    if (targetT <= 0 && targets.length < 8) {
+      targetT = L.targetInterval(elapsed);
+      var fromLeft = Math.random() < 0.5;
+      var kind = Math.random() < 0.3 ? "penguin" : "snowman";
+      var sp = speed * (kind === "penguin" ? rand(1.5, 2.2) : rand(0.8, 1.3));
+      spawnTarget(fromLeft ? -30 : L.W + 30, rand(260, 540), fromLeft ? 1 : -1, sp, kind);
+    }
+    if (enemyT <= 0 && targets.length > 0) {
+      enemyT = L.enemyInterval(elapsed);
+      var thrower = targets[Math.floor(Math.random() * targets.length)];
+      spawnIncoming(thrower);
+    }
+  }
+  // --- targets: drift, wrap around ---
+  for (var a = targets.length - 1; a >= 0; a--) {
+    var tg = targets[a];
+    tg.x += tg.dir * tg.speed * dt;
+    if (tg.x < -40) tg.x = L.W + 40;
+    else if (tg.x > L.W + 40) tg.x = -40;
+  }
+  // --- player snowballs: arc up, hit targets on the way ---
+  for (var b = balls.length - 1; b >= 0; b--) {
+    var bl = balls[b];
+    bl.t += dt;
+    bl.vy += L.GRAV * dt;
+    bl.x += bl.vx * dt;
+    bl.y += bl.vy * dt;
+    var hit = false;
+    for (var c = targets.length - 1; c >= 0; c--) {
+      var tt = targets[c];
+      if (L.circleHit(bl.x, bl.y, L.BALL_R, tt.x, tt.y, tt.r)) {
+        S.hits++;
+        var golden = tt.golden;
+        if (golden) S.goldenHits++;
+        var pts = scoreEvent(tt.kind === "penguin" ? L.PENGUIN_POINTS : L.SNOWMAN_POINTS, golden);
+        addFloat(tt.x, tt.y - 30, "+" + pts, golden ? "#ffd94d" : "#ffffff");
+        burst(tt.x, tt.y, golden ? "#ffd94d" : "#b6ff5e", golden ? 16 : 8);
+        if (golden) { sfx("golden"); buzz(40); } else { sfx("hit"); buzz(12); }
+        targets.splice(c, 1);
+        hit = true;
+        break;
+      }
+    }
+    if (hit || bl.y < -40 || bl.y > L.H + 20) balls.splice(b, 1);
+  }
+  // --- incoming enemy snowballs ---
+  for (var m = incoming.length - 1; m >= 0; m--) {
+    var ib2 = incoming[m];
+    ib2.t += dt;
+    ib2.vy += L.GRAV * dt;
+    ib2.x += ib2.vx * dt;
+    ib2.y += ib2.vy * dt;
+    if (ib2.y > L.H + 20 || ib2.x < -30 || ib2.x > L.W + 30) { incoming.splice(m, 1); continue; }
+    if (safeT <= 0 && invuln <= 0 && L.circleHit(player.x, L.PLAYER_Y, L.PLAYER_R, ib2.x, ib2.y, L.ENEMY_R)) {
+      incoming.splice(m, 1);
+      burst(ib2.x, ib2.y, "#ff5566", 14);
+      hurt("incoming");
+    }
+  }
+}
+
+function drawBackground() {
+  var g = ctx.createLinearGradient(0, 0, 0, L.H);
+  g.addColorStop(0, "#0a0618"); g.addColorStop(0.5, "#101a3d"); g.addColorStop(0.8, "#1a2a55"); g.addColorStop(1, "#0a0618");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, L.W, L.H);
+  drawMoon();
+  // distant pines.
+  ctx.save();
+  ctx.fillStyle = "#0d1f2e";
+  for (var px = 0; px < L.W; px += 46) {
+    var ph = 44 + (px % 3) * 14;
+    ctx.beginPath();
+    ctx.moveTo(px + 6, 660); ctx.lineTo(px + 23, 660 - ph); ctx.lineTo(px + 40, 660);
+    ctx.closePath(); ctx.fill();
+  }
+  ctx.restore();
+  // falling snowflakes.
+  ctx.save();
+  ctx.fillStyle = "rgba(230,240,255,0.85)";
+  for (var i = 0; i < flakes.length; i++) {
+    var fl = flakes[i];
+    ctx.beginPath(); ctx.arc(fl.x, fl.y, fl.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+  // snowy ground.
+  var gg = ctx.createLinearGradient(0, 640, 0, L.H);
+  gg.addColorStop(0, "#dfe9ff"); gg.addColorStop(1, "#9fb4dd");
+  ctx.fillStyle = gg; ctx.fillRect(0, 640, L.W, L.H - 640);
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 640, L.W, 3);
+}
+function drawMoon() {
+  ctx.save();
+  ctx.translate(404, 92);
+  var mg = ctx.createRadialGradient(0, 0, 4, 0, 0, 52);
+  mg.addColorStop(0, "rgba(255,244,200,0.5)"); mg.addColorStop(1, "rgba(255,244,200,0)");
+  ctx.fillStyle = mg;
+  ctx.beginPath(); ctx.arc(0, 0, 52, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#fff3c4";
+  ctx.beginPath(); ctx.arc(0, 0, 26, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+function drawSnowman(tg) {
+  ctx.save();
+  ctx.translate(tg.x, tg.y);
+  var body = tg.golden ? "#ffd94d" : "#f4f6ff";
+  var dark = tg.golden ? "#b8860b" : "#222233";
+  // glow.
+  var g = ctx.createRadialGradient(0, 0, 2, 0, 0, 44);
+  g.addColorStop(0, tg.golden ? "rgba(255,217,77,0.4)" : "rgba(180,220,255,0.28)");
+  g.addColorStop(1, "rgba(180,220,255,0)");
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(0, 0, 44, 0, Math.PI * 2); ctx.fill();
+  // body: three stacked circles.
+  var bg = ctx.createLinearGradient(0, -22, 0, 20);
+  bg.addColorStop(0, tg.golden ? "#ffe98a" : "#ffffff");
+  bg.addColorStop(1, body);
+  ctx.fillStyle = bg;
+  ctx.beginPath(); ctx.arc(0, 12, 13, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(0, -4, 10, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(0, -17, 7.5, 0, Math.PI * 2); ctx.fill();
+  // coal buttons + eyes.
+  ctx.fillStyle = dark;
+  ctx.beginPath(); ctx.arc(0, -2, 1.6, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(0, 6, 1.6, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(-2.8, -19, 1.4, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(2.8, -19, 1.4, 0, Math.PI * 2); ctx.fill();
+  // carrot nose.
+  ctx.fillStyle = "#ff7f2a";
+  ctx.beginPath(); ctx.moveTo(0, -16); ctx.lineTo(11, -14); ctx.lineTo(0, -12.5); ctx.closePath(); ctx.fill();
+  // stick arms.
+  ctx.strokeStyle = "#6b4a2f"; ctx.lineWidth = 2.5;
+  var wave = Math.sin(elapsed * 4 + tg.ph) * 3;
+  ctx.beginPath(); ctx.moveTo(-9, -4); ctx.lineTo(-20, -12 + wave); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(9, -4); ctx.lineTo(20, -12 - wave); ctx.stroke();
+  // top hat.
+  ctx.fillStyle = tg.golden ? "#8a6508" : "#1c1c2e";
+  ctx.fillRect(-7, -30, 14, 8);
+  ctx.fillRect(-10, -23, 20, 3);
+  if (tg.golden) {
+    ctx.fillStyle = "#fff3c4";
+    ctx.beginPath(); ctx.arc(0, -34, 2.5, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+}
+function drawPenguin(tg) {
+  ctx.save();
+  ctx.translate(tg.x, tg.y);
+  if (tg.dir < 0) ctx.scale(-1, 1);
+  var body = tg.golden ? "#ffd94d" : "#1e2438";
+  // glow.
+  var g = ctx.createRadialGradient(0, 0, 2, 0, 0, 34);
+  g.addColorStop(0, tg.golden ? "rgba(255,217,77,0.4)" : "rgba(120,200,255,0.3)");
+  g.addColorStop(1, "rgba(120,200,255,0)");
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(0, 0, 34, 0, Math.PI * 2); ctx.fill();
+  // body.
+  var bg = ctx.createLinearGradient(0, -16, 0, 14);
+  bg.addColorStop(0, tg.golden ? "#ffe98a" : "#2e3852");
+  bg.addColorStop(1, body);
+  ctx.fillStyle = bg;
+  ctx.beginPath(); ctx.ellipse(0, 0, 12, 15, 0, 0, Math.PI * 2); ctx.fill();
+  // belly.
+  ctx.fillStyle = tg.golden ? "#fff3c4" : "#eef4ff";
+  ctx.beginPath(); ctx.ellipse(1, 3, 7.5, 10, 0, 0, Math.PI * 2); ctx.fill();
+  // head + beak.
+  ctx.fillStyle = body;
+  ctx.beginPath(); ctx.arc(0, -14, 8, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#ffffff";
+  ctx.beginPath(); ctx.arc(3, -15, 2.2, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(-3, -15, 2.2, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#222233";
+  ctx.beginPath(); ctx.arc(3, -15, 1.1, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(-3, -15, 1.1, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#ff9d2e";
+  ctx.beginPath(); ctx.moveTo(0, -12); ctx.lineTo(6, -10); ctx.lineTo(0, -8); ctx.closePath(); ctx.fill();
+  // flippers.
+  ctx.fillStyle = body;
+  ctx.beginPath(); ctx.ellipse(-11, 0, 3.5, 8, 0.4, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(11, 0, 3.5, 8, -0.4, 0, Math.PI * 2); ctx.fill();
+  // feet.
+  ctx.fillStyle = "#ff9d2e";
+  ctx.beginPath(); ctx.ellipse(-5, 15, 4, 2, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(5, 15, 4, 2, 0, 0, Math.PI * 2); ctx.fill();
+  if (tg.golden) {
+    ctx.fillStyle = "#fff3c4";
+    ctx.beginPath(); ctx.arc(0, -26, 2.5, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+}
+function drawBall(bl, enemy) {
+  ctx.save();
+  ctx.translate(bl.x, bl.y);
+  var g = ctx.createRadialGradient(0, 0, 1, 0, 0, 18);
+  if (enemy) {
+    g.addColorStop(0, "rgba(255,90,110,0.55)"); g.addColorStop(1, "rgba(255,90,110,0)");
+  } else {
+    g.addColorStop(0, "rgba(160,220,255,0.55)"); g.addColorStop(1, "rgba(160,220,255,0)");
+  }
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(0, 0, 18, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = enemy ? "#ff8fa0" : "#ffffff";
+  ctx.beginPath(); ctx.arc(0, 0, L.BALL_R - 1, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = enemy ? "#c21830" : "#9fc8e8";
+  ctx.beginPath(); ctx.arc(-3, -3, 2.5, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(3, 2, 2, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+function drawPlayer() {
+  if (S.screen !== "playing") return;
+  if (invuln > 0 && Math.floor(elapsed * 14) % 2 === 0) return;
+  ctx.save();
+  ctx.translate(player.x, L.PLAYER_Y);
+  // shadow.
+  ctx.fillStyle = "rgba(20,30,60,0.25)";
+  ctx.beginPath(); ctx.ellipse(0, 26, 22, 6, 0, 0, Math.PI * 2); ctx.fill();
+  // body (red coat).
+  var bg = ctx.createLinearGradient(0, -14, 0, 22);
+  bg.addColorStop(0, "#ff6b6b"); bg.addColorStop(1, "#c21830");
+  ctx.fillStyle = bg;
+  ctx.beginPath(); ctx.ellipse(0, 8, 15, 16, 0, 0, Math.PI * 2); ctx.fill();
+  // scarf.
+  ctx.fillStyle = "#2ee66b";
+  ctx.fillRect(-12, -6, 24, 5);
+  ctx.fillRect(6, -2, 6, 12);
+  // head.
+  ctx.fillStyle = "#ffd9b3";
+  ctx.beginPath(); ctx.arc(0, -18, 12, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#222233";
+  ctx.beginPath(); ctx.arc(-4.5, -19, 1.6, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(4.5, -19, 1.6, 0, Math.PI * 2); ctx.fill();
+  // beanie.
+  ctx.fillStyle = "#7b2ff7";
+  ctx.beginPath(); ctx.arc(0, -22, 12, Math.PI, 0); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = "#ffd94d";
+  ctx.beginPath(); ctx.arc(0, -34, 4, 0, Math.PI * 2); ctx.fill();
+  // arms holding a snowball.
+  ctx.strokeStyle = "#c21830"; ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.moveTo(-10, 4); ctx.lineTo(-4, -8); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(10, 4); ctx.lineTo(4, -8); ctx.stroke();
+  ctx.fillStyle = "#ffffff";
+  ctx.beginPath(); ctx.arc(0, -12, 7, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+function drawThrowButton() {
+  if (S.screen !== "playing") return;
+  ctx.save();
+  ctx.translate(L.THROW_X, L.THROW_Y);
+  var ready = throwCd <= 0;
+  var g = ctx.createRadialGradient(0, 0, 4, 0, 0, L.THROW_R);
+  if (ready) {
+    g.addColorStop(0, "rgba(120,200,255,0.6)"); g.addColorStop(1, "rgba(40,120,220,0.15)");
+  } else {
+    g.addColorStop(0, "rgba(120,140,140,0.4)"); g.addColorStop(1, "rgba(80,90,90,0.1)");
+  }
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(0, 0, L.THROW_R, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = ready ? "#7dc8ff" : "#6a7a7a"; ctx.lineWidth = 2.5; ctx.stroke();
+  ctx.fillStyle = ready ? "#eaf6ff" : "#9aa8a8"; ctx.font = "bold 14px 'Segoe UI',system-ui,sans-serif";
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillText("THROW", 0, 1);
+  ctx.restore();
+}
+function drawHUD() {
+  ctx.save();
+  ctx.fillStyle = "rgba(10,6,24,0.72)";
+  ctx.fillRect(0, 0, L.W, L.HUD_H);
+  ctx.fillStyle = "#7dc8ff";
+  ctx.fillRect(0, L.HUD_H - 2, L.W, 2);
+  ctx.textBaseline = "alphabetic";
+  ctx.fillStyle = "#ffffff"; ctx.font = "bold 26px 'Segoe UI',system-ui,sans-serif";
+  ctx.textAlign = "left"; ctx.fillText("SCORE " + S.score, 14, 34);
+  ctx.textAlign = "center";
+  ctx.fillStyle = S.combo > 1 ? "#ffd94d" : "#b6ff5e";
+  ctx.fillText("x" + S.combo, L.W / 2, 34);
+  ctx.textAlign = "right";
+  ctx.fillStyle = S.timeLeft <= 10 ? "#ff5566" : "#ffffff";
+  ctx.fillText(Math.ceil(S.timeLeft) + "s", L.W - 14, 34);
+  ctx.textAlign = "left"; ctx.font = "22px 'Segoe UI',system-ui,sans-serif";
+  var hearts = "";
+  for (var i = 0; i < L.MAX_HEARTS; i++) hearts += i < S.hearts ? "❤" : "♡";
+  ctx.fillStyle = "#ff5566"; ctx.fillText(hearts, 14, 64);
+  ctx.textAlign = "right"; ctx.fillStyle = "#b6ff5e"; ctx.font = "15px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("BEST " + S.best, L.W - 14, 64);
+  ctx.restore();
+}
+function drawTitle() {
+  ctx.save();
+  ctx.fillStyle = "rgba(10,6,24,0.78)";
+  ctx.fillRect(0, 0, L.W, L.H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#7dc8ff"; ctx.font = "bold 54px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("NEON", L.W / 2, 240);
+  ctx.fillText("SNOWBALL", L.W / 2, 300);
+  ctx.fillStyle = "#b6ff5e"; ctx.font = "bold 22px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("60 seconds of snowball warfare", L.W / 2, 342);
+  ctx.fillStyle = "#ffffff"; ctx.font = "19px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("Drag to slide your thrower", L.W / 2, 408);
+  ctx.fillText("Tap THROW (or Space) to lob snowballs", L.W / 2, 438);
+  ctx.fillText("Snowmen 100 x combo · penguins 150 · golden 5x", L.W / 2, 468);
+  ctx.fillText("Dodge the snowballs they throw back!", L.W / 2, 498);
+  ctx.fillStyle = "#ffd94d"; ctx.font = "bold 26px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("TAP TO THROW", L.W / 2, 570);
+  if (S.best > 0) {
+    ctx.fillStyle = "#b6ff5e"; ctx.font = "18px 'Segoe UI',system-ui,sans-serif";
+    ctx.fillText("BEST " + S.best, L.W / 2, 620);
+  }
+  ctx.restore();
+}
+function drawOver() {
+  ctx.save();
+  ctx.fillStyle = "rgba(10,6,24,0.82)";
+  ctx.fillRect(0, 0, L.W, L.H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#7dc8ff"; ctx.font = "bold 46px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("SNOW DAY OVER", L.W / 2, 280);
+  ctx.fillStyle = "#ffffff"; ctx.font = "bold 34px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("SCORE " + S.score, L.W / 2, 350);
+  ctx.fillStyle = "#b6ff5e"; ctx.font = "20px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("BEST " + S.best + "  ·  HITS " + S.hits + "  ·  SPLATS " + S.incomingHits, L.W / 2, 392);
+  if (S.flawless) {
+    ctx.fillStyle = "#ffd94d"; ctx.font = "bold 22px 'Segoe UI',system-ui,sans-serif";
+    ctx.fillText("FLAWLESS +500 — not a single splat!", L.W / 2, 432);
+  }
+  ctx.fillStyle = "#ffd94d"; ctx.font = "bold 26px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("TAP TO THROW AGAIN", L.W / 2, 510);
+  ctx.restore();
+}
+function drawFloats() {
+  ctx.save();
+  ctx.textAlign = "center"; ctx.font = "bold 22px 'Segoe UI',system-ui,sans-serif";
+  for (var i = 0; i < floats.length; i++) {
+    var f = floats[i];
+    ctx.globalAlpha = 1 - f.t / 1.1;
+    ctx.fillStyle = f.col;
+    ctx.fillText(f.txt, f.x, f.y);
+  }
+  ctx.restore();
+}
+function drawParts() {
+  ctx.save();
+  for (var i = 0; i < parts.length; i++) {
+    var p = parts[i];
+    ctx.globalAlpha = 1 - p.t / 0.7;
+    ctx.fillStyle = p.col;
+    ctx.beginPath(); ctx.arc(p.x, p.y, 4 - p.t * 3, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+}
+function draw() {
+  ctx.setTransform(dpr * scale, 0, 0, dpr * scale, dpr * ox, dpr * oy);
+  if (shake > 0) ctx.translate(rand(-shake, shake), rand(-shake, shake));
+  // Clip to the world rect: drifting targets and their glows must not bleed
+  // into the dark letterbox margins on wide viewports.
+  ctx.save();
+  ctx.beginPath(); ctx.rect(0, 0, L.W, L.H); ctx.clip();
+  drawBackground();
+  var i;
+  for (i = 0; i < targets.length; i++) {
+    if (targets[i].kind === "penguin") drawPenguin(targets[i]); else drawSnowman(targets[i]);
+  }
+  for (i = 0; i < balls.length; i++) drawBall(balls[i], false);
+  for (i = 0; i < incoming.length; i++) drawBall(incoming[i], true);
+  drawPlayer();
+  drawParts();
+  drawFloats();
+  drawThrowButton();
+  drawHUD();
+  if (S.screen === "title") drawTitle();
+  if (S.screen === "over") drawOver();
+  if (flash > 0) {
+    ctx.fillStyle = "rgba(255,60,80," + (flash * 0.4).toFixed(3) + ")";
+    ctx.fillRect(0, 0, L.W, L.H);
+  }
+  ctx.restore();
+}
+
+// ---- input ----
+function toWorld(cx, cy) {
+  var r = canvas.getBoundingClientRect();
+  return { x: (cx - r.left - ox) / scale, y: (cy - r.top - oy) / scale };
+}
+function onDown(cx, cy) {
+  var w = toWorld(cx, cy);
+  if (S.screen === "title" || S.screen === "over") { startGame(); return; }
+  if (L.inThrowButton(w.x, w.y)) { throwBall(); return; }
+  steering = true; player.tx = L.clamp(w.x, L.PLAYER_MIN, L.PLAYER_MAX);
+}
+function onMove(cx, cy) {
+  if (!steering) return;
+  var w = toWorld(cx, cy);
+  player.tx = L.clamp(w.x, L.PLAYER_MIN, L.PLAYER_MAX);
+}
+function onUp() { steering = false; }
+canvas.addEventListener("pointerdown", function (e) { e.preventDefault(); onDown(e.clientX, e.clientY); });
+canvas.addEventListener("pointermove", function (e) { onMove(e.clientX, e.clientY); });
+canvas.addEventListener("pointerup", onUp);
+canvas.addEventListener("pointercancel", onUp);
+window.addEventListener("keydown", function (e) {
+  keys[e.key] = true;
+  if (e.key === " ") { e.preventDefault(); if (S.screen === "playing") throwBall(); else startGame(); }
+  if (e.key === "Enter" && S.screen !== "playing") startGame();
+  if (e.key === "m" || e.key === "M") {
+    muted = !muted;
+    try { localStorage.setItem("neon_snowball_mute", muted ? "1" : "0"); } catch (err) {}
+  }
+});
+window.addEventListener("keyup", function (e) { keys[e.key] = false; });
+
+// ---- debug hooks for automated checks ----
+window.__snowState = S;
+window.__snowDebug = {
+  state: function () {
+    return { screen: S.screen, score: S.score, best: S.best, combo: S.combo,
+      streak: S.streak, hits: S.hits, goldenHits: S.goldenHits,
+      targetSpawns: S.targetSpawns, incomingHits: S.incomingHits,
+      hearts: S.hearts, timeLeft: S.timeLeft,
+      player: { x: Math.round(player.x) },
+      targetCount: targets.length, hasTarget: targets.length > 0,
+      ballCount: balls.length, incomingCount: incoming.length,
+      throwCd: Math.round(throwCd * 100) / 100,
+      throwReady: throwCd <= 0 };
+  },
+  setAuto: function (b) { auto = !!b; if (auto && S.screen === "title") startGame(); },
+  parkPlayer: function () { safeT = 4; player.vx = 0; player.x = 240; player.tx = 240; },
+  debugSnowman: function () {
+    var snap = this.state();
+    targets = []; balls = []; incoming = [];
+    safeT = 4; invuln = 0; throwCd = 0;
+    spawnTarget(player.x, 400, 1, 0, "snowman", false);
+    throwBall();
+    return snap;
+  },
+  debugGolden: function () {
+    var snap = this.state();
+    targets = []; balls = []; incoming = [];
+    safeT = 4; invuln = 0; throwCd = 0;
+    spawnTarget(player.x, 400, 1, 0, "snowman", true);
+    throwBall();
+    return snap;
+  },
+  debugThrowMiss: function () {
+    var snap = this.state();
+    targets = []; balls = []; incoming = [];
+    safeT = 4; invuln = 0; throwCd = 0;
+    throwBall();
+    return snap;
+  },
+  debugIncoming: function () {
+    var snap = this.state();
+    incoming = [];
+    safeT = 0; invuln = 0;
+    spawnIncoming({ x: player.x, y: 300 });
+    return snap;
+  }
+};
+
+// ---- main loop ----
+var last = 0;
+function frame(ts) {
+  var dt = Math.min(0.05, (ts - last) / 1000 || 0.016);
+  last = ts;
+  update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+if (window.location.search.indexOf("auto=1") !== -1) {
+  auto = true;
+  startGame();
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
