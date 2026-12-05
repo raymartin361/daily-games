@@ -1,0 +1,831 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Neon Fireworks — Day 71</title>
+<meta name="description" content="Neon Fireworks — 60 seconds of fireworks chaos! Slide the launcher, fire rockets, burst them mid-flight to collect drifting stars for 100 x combo, chain 4 scoring bursts to raise it to x5, golden stars pay 5x. Never burst inside a storm cloud!">
+<script data-goatcounter="https://raymartin.goatcounter.com/count" async src="//gc.zgo.at/count.js"></script>
+<style>
+html,body{overflow:hidden;position:fixed;width:100%;overscroll-behavior:none}
+html,body{height:100%;margin:0;padding:0;background:#05060f;touch-action:none;-webkit-user-select:none;user-select:none;font-family:'Segoe UI',system-ui,sans-serif}
+#c{position:fixed;inset:0;display:block;touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+/* Neon Fireworks — Day 71. A 60-second fireworks game.
+   Drag (or arrow keys) to slide the launcher along the bottom; tap
+   LAUNCH (or Space) to fire a rocket; tap BURST (or Space again, or tap
+   the sky) to detonate it mid-flight — it auto-bursts at its apex if you
+   don't tap. The burst throws 24 sparks; every drifting star inside the
+   burst radius is collected. Each star pays 100 x combo; a burst that
+   collects >=1 star chains the streak; 4 chained scoring bursts raise
+   the combo x1->x5. A burst collecting 0 stars resets the combo. Every
+   6th star spawned is GOLDEN (5x). Dark storm clouds drift across the
+   sky — if a rocket bursts while inside a cloud, it fizzles: no stars,
+   -1 heart, combo reset. 3 hearts; hearts-out ends the game early.
+   60s timer; flawless (no hearts lost) +500. Best score persisted. */
+if (typeof document !== "undefined") {
+  document.addEventListener("touchmove", function (e) { e.preventDefault(); }, { passive: false });
+}
+
+//LOGIC-START
+var FireworksLogic = (function () {
+  var W = 480, H = 800;
+  var GAME_TIME = 60, MAX_HEARTS = 3;
+  var HUD_H = 76;
+  var LAUNCHER_Y = 700, LAUNCHER_R = 20, LAUNCHER_X0 = 240;
+  var LAUNCH_CD = 0.6;
+  var BTN_Y = 712, BTN_R = 42;
+  var ROCKET_VY0 = -560, ROCKET_GRAV = 300;
+  var BURST_R = 110, BURST_SPARKS = 24;
+  var STAR_POINTS = 100, STAR_R = 12, STAR_LIFE = 8;
+  var CLOUD_R_MIN = 38, CLOUD_R_MAX = 52;
+  var FLAWLESS_BONUS = 500;
+  var STEER_ACCEL = 2400, STEER_DAMP = 4.0;
+  var SKY_TOP = 130, SKY_BOTTOM = 560;
+
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  // WIDE PLAYFIELD: world width scales with the viewport on wide screens
+  // (min 480 so mobile is unchanged), like Neon Plinko.
+  function computeWorld(vw) {
+    var w = Math.round(vw * 0.92);
+    if (w < 480) w = 480;
+    if (w > 1120) w = 1120;
+    return { w: w, h: 800 };
+  }
+  function launcherMin() { return 40; }
+  function launcherMax(w) { return w - 40; }
+  function launchBtnX(w) { return w - 68; }
+  function burstBtnX() { return 68; }
+  function makeState() {
+    return { screen: "title", score: 0, best: 0, combo: 1, streak: 0,
+      scored: 0, goldenHits: 0, bursts: 0, emptyBursts: 0, fizzles: 0,
+      starSpawns: 0, hearts: MAX_HEARTS, timeLeft: GAME_TIME,
+      flawless: false };
+  }
+  // combo: +1 every 4 consecutive scoring bursts, capped at x5.
+  function comboForStreak(streak) {
+    var c = 1 + Math.floor(streak / 4);
+    return c > 5 ? 5 : c;
+  }
+  function scorePoints(base, combo, golden) {
+    return base * combo * (golden ? 5 : 1);
+  }
+  // every 6th star spawned is golden (visibly gold, pays 5x).
+  function isGoldenSpawn(n) { return n > 0 && n % 6 === 0; }
+  // rocket physics: launched from rest-height startY with vy0, gravity g.
+  function rocketApexY(startY) {
+    return startY - (ROCKET_VY0 * ROCKET_VY0) / (2 * ROCKET_GRAV);
+  }
+  function rocketTimeToApex() { return -ROCKET_VY0 / ROCKET_GRAV; }
+  function rocketYAt(startY, t) {
+    return startY + ROCKET_VY0 * t + 0.5 * ROCKET_GRAV * t * t;
+  }
+  // stars collected by a burst: indices of stars within radius (+ star r).
+  function burstCollect(bx, by, stars, radius) {
+    var hit = [];
+    for (var i = 0; i < stars.length; i++) {
+      var dx = stars[i].x - bx, dy = stars[i].y - by;
+      var rr = radius + stars[i].r;
+      if (dx * dx + dy * dy <= rr * rr) hit.push(i);
+    }
+    return hit;
+  }
+  // a burst fizzles if its centre is inside any cloud (cloud radius + 8).
+  function inCloud(bx, by, clouds) {
+    for (var i = 0; i < clouds.length; i++) {
+      var dx = clouds[i].x - bx, dy = clouds[i].y - by;
+      var rr = clouds[i].r + 8;
+      if (dx * dx + dy * dy < rr * rr) return true;
+    }
+    return false;
+  }
+  function inLaunchButton(wx, wy, w) {
+    var dx = wx - launchBtnX(w), dy = wy - BTN_Y;
+    return dx * dx + dy * dy <= BTN_R * BTN_R;
+  }
+  function inBurstButton(wx, wy) {
+    var dx = wx - burstBtnX(), dy = wy - BTN_Y;
+    return dx * dx + dy * dy <= BTN_R * BTN_R;
+  }
+  // star spawn interval tightens 0.9s -> 0.45s over the 60s.
+  function starInterval(t) { return Math.max(0.45, 0.9 - t * 0.008); }
+  // cloud spawn interval tightens 3.4s -> 2.0s over the 60s.
+  function cloudInterval(t) { return Math.max(2.0, 3.4 - t * 0.02); }
+  function steerVel(v, input, dt) {
+    return (v + STEER_ACCEL * input * dt) * Math.exp(-STEER_DAMP * dt);
+  }
+  return { W: W, H: H, GAME_TIME: GAME_TIME, MAX_HEARTS: MAX_HEARTS,
+    HUD_H: HUD_H, LAUNCHER_Y: LAUNCHER_Y, LAUNCHER_R: LAUNCHER_R,
+    LAUNCHER_X0: LAUNCHER_X0, LAUNCH_CD: LAUNCH_CD,
+    BTN_Y: BTN_Y, BTN_R: BTN_R,
+    ROCKET_VY0: ROCKET_VY0, ROCKET_GRAV: ROCKET_GRAV,
+    BURST_R: BURST_R, BURST_SPARKS: BURST_SPARKS,
+    STAR_POINTS: STAR_POINTS, STAR_R: STAR_R, STAR_LIFE: STAR_LIFE,
+    CLOUD_R_MIN: CLOUD_R_MIN, CLOUD_R_MAX: CLOUD_R_MAX,
+    FLAWLESS_BONUS: FLAWLESS_BONUS, STEER_ACCEL: STEER_ACCEL,
+    STEER_DAMP: STEER_DAMP, SKY_TOP: SKY_TOP, SKY_BOTTOM: SKY_BOTTOM,
+    clamp: clamp, computeWorld: computeWorld,
+    launcherMin: launcherMin, launcherMax: launcherMax,
+    launchBtnX: launchBtnX, burstBtnX: burstBtnX,
+    makeState: makeState, comboForStreak: comboForStreak,
+    scorePoints: scorePoints, isGoldenSpawn: isGoldenSpawn,
+    rocketApexY: rocketApexY, rocketTimeToApex: rocketTimeToApex,
+    rocketYAt: rocketYAt, burstCollect: burstCollect, inCloud: inCloud,
+    inLaunchButton: inLaunchButton, inBurstButton: inBurstButton,
+    starInterval: starInterval, cloudInterval: cloudInterval,
+    steerVel: steerVel };
+})();
+//LOGIC-END
+
+var L = FireworksLogic;
+var canvas = document.getElementById("c");
+var ctx = canvas.getContext("2d");
+var vw = 0, vh = 0, dpr = 1, scale = 1, ox = 0, oy = 0;
+var WW = 480, WD = L.computeWorld(480);
+var S = L.makeState();
+try { S.best = parseInt(localStorage.getItem("neon_fireworks_best") || "0", 10) || 0; } catch (e) {}
+var launcher = { x: L.LAUNCHER_X0, vx: 0, tx: L.LAUNCHER_X0 };
+var rocket = null;
+var stars = [], clouds = [], floats = [], parts = [], rings = [];
+var bgStars = [], buildings = [];
+for (var si = 0; si < 70; si++) bgStars.push({ x: Math.random() * 1120, y: Math.random() * 560, r: Math.random() * 1.4 + 0.5, ph: Math.random() * 6.28 });
+var elapsed = 0, starT = 0, cloudT = 0, launchCd = 0, safeT = 0;
+var shake = 0, flash = 0, auto = false, steering = false, keys = {};
+var downX = 0, downY = 0, downT = 0, recentBurst = 0;
+
+function buildSkyline() {
+  buildings = [];
+  var x = 0;
+  while (x < WW) {
+    var w = rand(36, 70), h = rand(50, 150);
+    buildings.push({ x: x, w: w, h: h, seed: Math.floor(Math.random() * 1000) });
+    x += w + rand(2, 8);
+  }
+}
+function resize() {
+  vw = window.innerWidth; vh = window.innerHeight;
+  dpr = Math.min(2, window.devicePixelRatio || 1);
+  canvas.width = vw * dpr; canvas.height = vh * dpr;
+  canvas.style.width = vw + "px"; canvas.style.height = vh + "px";
+  WD = L.computeWorld(vw);
+  if (WD.w !== WW) { WW = WD.w; buildSkyline(); }
+  scale = Math.min(vw / WW, vh / L.H);
+  ox = (vw - WW * scale) / 2; oy = (vh - L.H * scale) / 2;
+  launcher.x = L.clamp(launcher.x, L.launcherMin(), L.launcherMax(WW));
+  launcher.tx = L.clamp(launcher.tx, L.launcherMin(), L.launcherMax(WW));
+}
+window.addEventListener("resize", resize);
+window.addEventListener("orientationchange", resize);
+buildSkyline();
+resize();
+
+var AC = null, muted = false;
+try { muted = localStorage.getItem("neon_fireworks_mute") === "1"; } catch (e) {}
+function ac() {
+  if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
+  if (AC && AC.state === "suspended") AC.resume();
+  return AC;
+}
+function tone(freq, dur, type, vol, slideTo) {
+  if (muted) return;
+  var a = ac(); if (!a) return;
+  var o = a.createOscillator(), g = a.createGain();
+  o.type = type || "sine"; o.frequency.setValueAtTime(freq, a.currentTime);
+  if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, a.currentTime + dur);
+  g.gain.setValueAtTime(vol || 0.12, a.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, a.currentTime + dur);
+  o.connect(g); g.connect(a.destination);
+  o.start(); o.stop(a.currentTime + dur);
+}
+function sfx(name) {
+  if (name === "launch") { tone(280, 0.28, "sine", 0.14, 920); }
+  else if (name === "burst") { tone(760, 0.1, "triangle", 0.16, 180); tone(180, 0.22, "square", 0.1, 60); }
+  else if (name === "golden") { tone(660, 0.1, "triangle", 0.14); setTimeout(function () { tone(880, 0.1, "triangle", 0.14); }, 70); setTimeout(function () { tone(1320, 0.16, "triangle", 0.14); }, 140); }
+  else if (name === "hurt") { tone(140, 0.25, "square", 0.16, 60); }
+  else if (name === "click") { tone(520, 0.07, "sine", 0.1); }
+  else if (name === "over") { tone(523, 0.15, "triangle", 0.12); setTimeout(function () { tone(659, 0.15, "triangle", 0.12); }, 150); setTimeout(function () { tone(784, 0.25, "triangle", 0.12); }, 300); }
+}
+function buzz(p) { try { if (navigator.vibrate) navigator.vibrate(p); } catch (e) {} }
+
+function rand(a, b) { return a + Math.random() * (b - a); }
+function addFloat(x, y, txt, col) { floats.push({ x: x, y: y, txt: txt, col: col, t: 0 }); }
+function burst(x, y, col, n) {
+  for (var i = 0; i < n; i++) {
+    var a = Math.random() * Math.PI * 2, sp = rand(40, 190);
+    parts.push({ x: x, y: y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, t: 0, col: col });
+  }
+}
+function scoreEvent(base, golden) {
+  var pts = L.scorePoints(base, S.combo, golden);
+  S.score += pts; S.streak++; S.combo = L.comboForStreak(S.streak); S.scored++;
+  return pts;
+}
+function launchRocket() {
+  if (S.screen !== "playing" || rocket || launchCd > 0) return false;
+  launchCd = L.LAUNCH_CD;
+  rocket = { x: launcher.x, y: L.LAUNCHER_Y, vy: L.ROCKET_VY0, t: 0 };
+  sfx("launch"); buzz(10);
+  return true;
+}
+function burstRocket() {
+  if (!rocket) return false;
+  var bx = rocket.x, by = rocket.y;
+  rocket = null;
+  S.bursts++;
+  recentBurst = 0.6;
+  if (L.inCloud(bx, by, clouds)) {
+    S.fizzles++; S.hearts--; S.streak = 0; S.combo = 1;
+    shake = 10; flash = 0.45;
+    sfx("hurt"); buzz([60, 40, 80]);
+    addFloat(bx, by - 34, "FIZZLED!", "#9aa8c8");
+    burst(bx, by, "#5a6a8a", 10);
+    if (S.hearts <= 0) endGame();
+    return true;
+  }
+  var hits = L.burstCollect(bx, by, stars, L.BURST_R);
+  burst(bx, by, "#ffd94d", L.BURST_SPARKS);
+  rings.push({ x: bx, y: by, t: 0 });
+  sfx("burst"); buzz(15);
+  if (hits.length === 0) {
+    S.emptyBursts++; S.streak = 0; S.combo = 1;
+    addFloat(bx, by - 34, "EMPTY", "#9aa8c8");
+    return true;
+  }
+  var anyGolden = false;
+  hits.sort(function (a, b) { return b - a; });
+  for (var i = 0; i < hits.length; i++) {
+    var st = stars[hits[i]];
+    var pts = scoreEvent(L.STAR_POINTS, st.golden);
+    if (st.golden) { S.goldenHits++; anyGolden = true; }
+    addFloat(st.x, st.y - 18, "+" + pts, st.golden ? "#ffd94d" : "#ffffff");
+    stars.splice(hits[i], 1);
+  }
+  if (anyGolden) { sfx("golden"); buzz(40); }
+  return true;
+}
+function endGame() {
+  S.screen = "over";
+  if (S.hearts === L.MAX_HEARTS) { S.score += L.FLAWLESS_BONUS; S.flawless = true; }
+  if (S.score > S.best) {
+    S.best = S.score;
+    try { localStorage.setItem("neon_fireworks_best", String(S.best)); } catch (e) {}
+  }
+  sfx("over"); buzz(120);
+}
+function startGame() {
+  S = L.makeState();
+  try { S.best = parseInt(localStorage.getItem("neon_fireworks_best") || "0", 10) || 0; } catch (e) {}
+  launcher.x = L.LAUNCHER_X0; launcher.vx = 0; launcher.tx = L.LAUNCHER_X0;
+  rocket = null;
+  stars = []; clouds = []; floats = []; parts = []; rings = [];
+  elapsed = 0; starT = 0.6; cloudT = 2.5; launchCd = 0; safeT = 0;
+  spawnStar(WW * 0.2, 220, false, 0);
+  spawnStar(WW * 0.4, 320, false, 0);
+  spawnStar(WW * 0.6, 200, false, 0);
+  spawnStar(WW * 0.8, 340, false, 0);
+  S.screen = "playing";
+  sfx("click"); buzz(20);
+}
+function spawnStar(x, y, golden, vx) {
+  S.starSpawns++;
+  var g = (golden === undefined) ? L.isGoldenSpawn(S.starSpawns) : !!golden;
+  var xx = (x === undefined) ? rand(30, WW - 30) : x;
+  var yy = (y === undefined) ? rand(L.SKY_TOP, L.SKY_BOTTOM) : y;
+  stars.push({ x: xx, y: yy, y0: yy, vx: (vx === undefined) ? rand(-18, 18) : vx,
+    ph: Math.random() * 6.28, golden: g, t: 0, life: L.STAR_LIFE, r: L.STAR_R, amp: 8 });
+}
+function spawnCloud(x, y, vx) {
+  var dir = Math.random() < 0.5 ? 1 : -1;
+  var xx = (x === undefined) ? (dir > 0 ? -70 : WW + 70) : x;
+  var yy = (y === undefined) ? rand(150, 460) : y;
+  clouds.push({ x: xx, y: yy, r: rand(L.CLOUD_R_MIN, L.CLOUD_R_MAX),
+    vx: (vx === undefined) ? dir * rand(25, 55) : vx, ph: Math.random() * 6.28 });
+}
+function update(dt) {
+  for (var j = floats.length - 1; j >= 0; j--) {
+    floats[j].t += dt; floats[j].y -= 34 * dt;
+    if (floats[j].t > 1.1) floats.splice(j, 1);
+  }
+  for (var k = parts.length - 1; k >= 0; k--) {
+    var p = parts[k]; p.t += dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vx *= 0.98; p.vy *= 0.98;
+    if (p.t > 0.7) parts.splice(k, 1);
+  }
+  for (var rg = rings.length - 1; rg >= 0; rg--) {
+    rings[rg].t += dt;
+    if (rings[rg].t > 0.5) rings.splice(rg, 1);
+  }
+  if (shake > 0) shake = Math.max(0, shake - dt * 26);
+  if (flash > 0) flash = Math.max(0, flash - dt * 1.6);
+  if (launchCd > 0) launchCd -= dt;
+  if (safeT > 0) safeT -= dt;
+  if (recentBurst > 0) recentBurst -= dt;
+  if (S.screen !== "playing") return;
+  elapsed += dt;
+  S.timeLeft = Math.max(0, L.GAME_TIME - elapsed);
+  if (S.timeLeft <= 0) { endGame(); return; }
+  // --- autopilot ---
+  if (auto) {
+    var target = null, bestSc = -1e9;
+    for (var ti = 0; ti < stars.length; ti++) {
+      var st2 = stars[ti];
+      var sc = (st2.golden ? 300 : 0) - Math.abs(st2.x - launcher.x) * 0.5 - Math.abs(st2.y - 300) * 0.1;
+      if (sc > bestSc) { bestSc = sc; target = st2; }
+    }
+    if (target) launcher.tx = L.clamp(target.x, L.launcherMin(), L.launcherMax(WW));
+    if (!rocket && launchCd <= 0 && target) {
+      var apexPt = { x: launcher.x, y: L.rocketApexY(L.LAUNCHER_Y) };
+      if (Math.abs(target.x - launcher.x) < 40 && !L.inCloud(apexPt.x, apexPt.y, clouds)) launchRocket();
+    }
+    if (rocket) {
+      var bp = { x: rocket.x, y: rocket.y };
+      var nearStar = false;
+      for (var nj = 0; nj < stars.length; nj++) {
+        var dx = stars[nj].x - rocket.x, dy = stars[nj].y - rocket.y;
+        if (dx * dx + dy * dy < (L.BURST_R + 10) * (L.BURST_R + 10)) { nearStar = true; break; }
+      }
+      if (nearStar && !L.inCloud(bp.x, bp.y, clouds)) burstRocket();
+      if (rocket && rocket.vy > -80) {
+        var ap2 = { x: rocket.x, y: L.rocketApexY(L.LAUNCHER_Y) };
+        if (L.inCloud(ap2.x, ap2.y, clouds) && !L.inCloud(bp.x, bp.y, clouds)) burstRocket();
+      }
+    }
+  }
+  // --- steering: pointer target or keys ---
+  var ix = 0;
+  if (steering || auto) {
+    ix = L.clamp((launcher.tx - launcher.x) / 60, -1, 1);
+  } else {
+    if (keys["ArrowLeft"] || keys["a"]) ix -= 1;
+    if (keys["ArrowRight"] || keys["d"]) ix += 1;
+  }
+  launcher.vx = L.steerVel(launcher.vx, ix, dt);
+  launcher.x = L.clamp(launcher.x + launcher.vx * dt, L.launcherMin(), L.launcherMax(WW));
+  // --- spawns (suspended while safeT) ---
+  if (safeT <= 0) {
+    starT -= dt; cloudT -= dt;
+    if (starT <= 0 && stars.length < 12) {
+      starT = L.starInterval(elapsed);
+      // 45% of spawns cluster near an existing star, so bursts can
+      // actually collect more than one star at a time.
+      if (stars.length > 0 && Math.random() < 0.45) {
+        var anchor = stars[Math.floor(Math.random() * stars.length)];
+        spawnStar(L.clamp(anchor.x + rand(-70, 70), 30, WW - 30),
+          L.clamp(anchor.y + rand(-50, 50), L.SKY_TOP, L.SKY_BOTTOM));
+      } else {
+        spawnStar();
+      }
+    }
+    if (cloudT <= 0 && clouds.length < 3) {
+      cloudT = L.cloudInterval(elapsed);
+      spawnCloud();
+    }
+  }
+  // --- stars: drift, bob, age out ---
+  for (var a = stars.length - 1; a >= 0; a--) {
+    var st3 = stars[a];
+    st3.t += dt;
+    st3.x += st3.vx * dt;
+    if (st3.x < 24) { st3.x = 24; st3.vx = Math.abs(st3.vx); }
+    else if (st3.x > WW - 24) { st3.x = WW - 24; st3.vx = -Math.abs(st3.vx); }
+    st3.y = st3.y0 + Math.sin(elapsed * 1.2 + st3.ph) * st3.amp;
+    if (st3.t > st3.life) stars.splice(a, 1);
+  }
+  // --- clouds: drift, wrap around ---
+  for (var b = clouds.length - 1; b >= 0; b--) {
+    var cl = clouds[b];
+    cl.x += cl.vx * dt;
+    if (cl.x < -90) cl.x = WW + 90;
+    else if (cl.x > WW + 90) cl.x = -90;
+  }
+  // --- rocket: rise, auto-burst at apex ---
+  if (rocket) {
+    rocket.t += dt;
+    rocket.vy += L.ROCKET_GRAV * dt;
+    rocket.y += rocket.vy * dt;
+    if (rocket.vy >= 0 || rocket.y < 90) burstRocket();
+  }
+}
+
+function drawBackground() {
+  var g = ctx.createLinearGradient(0, 0, 0, L.H);
+  g.addColorStop(0, "#05060f"); g.addColorStop(0.45, "#0d1030"); g.addColorStop(0.75, "#1a1445"); g.addColorStop(1, "#0a0618");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, WW, L.H);
+  // twinkling background stars.
+  ctx.save();
+  for (var i = 0; i < bgStars.length; i++) {
+    var st = bgStars[i];
+    if (st.x > WW) continue;
+    ctx.globalAlpha = 0.4 + 0.6 * Math.abs(Math.sin(elapsed * 1.5 + st.ph));
+    ctx.fillStyle = "#dfe9ff";
+    ctx.beginPath(); ctx.arc(st.x, st.y, st.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+  drawMoon();
+}
+function drawMoon() {
+  ctx.save();
+  ctx.translate(WW - 76, 92);
+  var mg = ctx.createRadialGradient(0, 0, 4, 0, 0, 52);
+  mg.addColorStop(0, "rgba(255,244,200,0.5)"); mg.addColorStop(1, "rgba(255,244,200,0)");
+  ctx.fillStyle = mg;
+  ctx.beginPath(); ctx.arc(0, 0, 52, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#fff3c4";
+  ctx.beginPath(); ctx.arc(0, 0, 26, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "rgba(210,190,140,0.7)";
+  ctx.beginPath(); ctx.arc(-8, -6, 5, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(9, 8, 3.5, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+function drawSkyline() {
+  for (var i = 0; i < buildings.length; i++) {
+    var b = buildings[i];
+    var top = 800 - b.h;
+    var bg = ctx.createLinearGradient(b.x, 0, b.x + b.w, 0);
+    bg.addColorStop(0, "#0d1030"); bg.addColorStop(0.5, "#171a3d"); bg.addColorStop(1, "#0d1030");
+    ctx.fillStyle = bg;
+    ctx.fillRect(b.x, top, b.w, b.h);
+    // lit windows.
+    var cols = Math.max(1, Math.floor(b.w / 16));
+    var rows = Math.max(1, Math.floor(b.h / 24));
+    for (var c = 0; c < cols; c++) {
+      for (var r = 0; r < rows; r++) {
+        if (((b.seed + c * 7 + r * 13) % 3) !== 0) continue;
+        ctx.fillStyle = ((b.seed + c + r) % 5 === 0) ? "#ffd94d" : "#7fe7ff";
+        ctx.globalAlpha = 0.85;
+        ctx.fillRect(b.x + 5 + c * 16, top + 8 + r * 24, 8, 11);
+        ctx.globalAlpha = 1;
+      }
+    }
+    // rooftop beacon.
+    if (b.h > 110) {
+      ctx.fillStyle = "#ff5566";
+      ctx.beginPath(); ctx.arc(b.x + b.w / 2, top - 4, 2.5, 0, Math.PI * 2); ctx.fill();
+    }
+  }
+}
+function drawCloud(cl) {
+  ctx.save();
+  ctx.translate(cl.x, cl.y);
+  var g = ctx.createRadialGradient(0, 0, 4, 0, 0, cl.r + 18);
+  g.addColorStop(0, "rgba(90,80,140,0.5)"); g.addColorStop(1, "rgba(90,80,140,0)");
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(0, 0, cl.r + 18, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#2e2e4a";
+  ctx.beginPath(); ctx.arc(-cl.r * 0.5, 2, cl.r * 0.5, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(0, -cl.r * 0.28, cl.r * 0.62, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(cl.r * 0.5, 2, cl.r * 0.5, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#ffd94d";
+  var flick = Math.sin(elapsed * 6 + cl.ph) > 0.6;
+  if (flick) {
+    ctx.beginPath();
+    ctx.moveTo(2, 8); ctx.lineTo(-4, 22); ctx.lineTo(2, 22); ctx.lineTo(-3, 34); ctx.lineTo(8, 16); ctx.lineTo(2, 16);
+    ctx.closePath(); ctx.fill();
+  }
+  ctx.restore();
+}
+function drawStar(st) {
+  ctx.save();
+  ctx.translate(st.x, st.y);
+  var fade = st.t > st.life - 1 ? Math.max(0, st.life - st.t) : 1;
+  ctx.globalAlpha = fade;
+  if (st.golden) {
+    var gg = ctx.createRadialGradient(0, 0, 2, 0, 0, 34);
+    gg.addColorStop(0, "rgba(255,217,77,0.55)"); gg.addColorStop(1, "rgba(255,217,77,0)");
+    ctx.fillStyle = gg;
+    ctx.beginPath(); ctx.arc(0, 0, 34, 0, Math.PI * 2); ctx.fill();
+  }
+  var tw = 0.75 + 0.25 * Math.sin(elapsed * 3 + st.ph);
+  ctx.fillStyle = st.golden ? "#ffd94d" : "#b6ff5e";
+  ctx.globalAlpha = fade * tw;
+  // 4-point star.
+  ctx.beginPath();
+  ctx.moveTo(0, -L.STAR_R); ctx.quadraticCurveTo(3, -3, L.STAR_R, 0);
+  ctx.quadraticCurveTo(3, 3, 0, L.STAR_R); ctx.quadraticCurveTo(-3, 3, -L.STAR_R, 0);
+  ctx.quadraticCurveTo(-3, -3, 0, -L.STAR_R);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = "#ffffff";
+  ctx.beginPath(); ctx.arc(0, 0, 3.5, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+function drawRocket() {
+  if (!rocket) return;
+  ctx.save();
+  ctx.translate(rocket.x, rocket.y);
+  var g = ctx.createRadialGradient(0, 0, 2, 0, 0, 26);
+  g.addColorStop(0, "rgba(255,150,80,0.7)"); g.addColorStop(1, "rgba(255,150,80,0)");
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(0, 10, 26, 0, Math.PI * 2); ctx.fill();
+  // flame trail.
+  ctx.fillStyle = "#ff9d5e";
+  ctx.beginPath(); ctx.moveTo(-4, 8); ctx.lineTo(0, 26 + Math.random() * 10); ctx.lineTo(4, 8); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = "#ffd94d";
+  ctx.beginPath(); ctx.moveTo(-2.5, 8); ctx.lineTo(0, 20 + Math.random() * 6); ctx.lineTo(2.5, 8); ctx.closePath(); ctx.fill();
+  // rocket body.
+  var rg = ctx.createLinearGradient(-6, 0, 6, 0);
+  rg.addColorStop(0, "#c21830"); rg.addColorStop(0.5, "#ff6b6b"); rg.addColorStop(1, "#c21830");
+  ctx.fillStyle = rg;
+  ctx.beginPath(); ctx.moveTo(0, -14); ctx.lineTo(6, -2); ctx.lineTo(6, 8); ctx.lineTo(-6, 8); ctx.lineTo(-6, -2); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = "#ffd94d";
+  ctx.beginPath(); ctx.arc(0, -4, 2.5, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+function drawLauncher() {
+  ctx.save();
+  ctx.translate(launcher.x, L.LAUNCHER_Y);
+  var g = ctx.createRadialGradient(0, 0, 4, 0, 0, 56);
+  g.addColorStop(0, "rgba(127,231,255,0.35)"); g.addColorStop(1, "rgba(127,231,255,0)");
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(0, 0, 56, 0, Math.PI * 2); ctx.fill();
+  // launch tube.
+  var tg = ctx.createLinearGradient(-8, 0, 8, 0);
+  tg.addColorStop(0, "#1a2a55"); tg.addColorStop(0.5, "#3d5a99"); tg.addColorStop(1, "#1a2a55");
+  ctx.fillStyle = tg;
+  ctx.fillRect(-8, -34, 16, 44);
+  ctx.fillStyle = "#7fe7ff";
+  ctx.fillRect(-10, -36, 20, 5);
+  // base.
+  var bg2 = ctx.createLinearGradient(-22, 0, 22, 0);
+  bg2.addColorStop(0, "#c21830"); bg2.addColorStop(0.5, "#ff6b6b"); bg2.addColorStop(1, "#c21830");
+  ctx.fillStyle = bg2;
+  ctx.beginPath();
+  ctx.moveTo(-22, 10); ctx.lineTo(22, 10); ctx.lineTo(16, 26); ctx.lineTo(-16, 26);
+  ctx.closePath(); ctx.fill();
+  // wheels.
+  ctx.fillStyle = "#0a0e24";
+  ctx.beginPath(); ctx.arc(-12, 26, 5, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(12, 26, 5, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#ffd94d";
+  ctx.beginPath(); ctx.arc(-12, 26, 2, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(12, 26, 2, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+function drawButton(x, label, ready, col) {
+  ctx.save();
+  ctx.translate(x, L.BTN_Y);
+  var g = ctx.createRadialGradient(0, 0, 4, 0, 0, L.BTN_R);
+  if (ready) {
+    g.addColorStop(0, col + "99"); g.addColorStop(1, col + "26");
+  } else {
+    g.addColorStop(0, "rgba(120,140,140,0.4)"); g.addColorStop(1, "rgba(80,90,90,0.1)");
+  }
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(0, 0, L.BTN_R, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = ready ? col : "#6a7a7a"; ctx.lineWidth = 2.5; ctx.stroke();
+  ctx.fillStyle = ready ? "#ffffff" : "#9aa8a8"; ctx.font = "bold 13px 'Segoe UI',system-ui,sans-serif";
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillText(label, 0, 1);
+  ctx.restore();
+}
+function drawParts() {
+  ctx.save();
+  for (var i = 0; i < parts.length; i++) {
+    var p = parts[i];
+    ctx.globalAlpha = 1 - p.t / 0.7;
+    ctx.fillStyle = p.col;
+    ctx.beginPath(); ctx.arc(p.x, p.y, 4 - p.t * 3, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+}
+function drawRings() {
+  ctx.save();
+  for (var i = 0; i < rings.length; i++) {
+    var r = rings[i];
+    ctx.globalAlpha = 1 - r.t / 0.5;
+    ctx.strokeStyle = "#ffd94d"; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(r.x, r.y, 12 + r.t * 260, 0, Math.PI * 2); ctx.stroke();
+  }
+  ctx.restore();
+}
+function drawHUD() {
+  ctx.save();
+  ctx.fillStyle = "rgba(5,6,15,0.72)";
+  ctx.fillRect(0, 0, WW, L.HUD_H);
+  ctx.fillStyle = "#7fe7ff";
+  ctx.fillRect(0, L.HUD_H - 2, WW, 2);
+  ctx.textBaseline = "alphabetic";
+  ctx.fillStyle = "#ffffff"; ctx.font = "bold 26px 'Segoe UI',system-ui,sans-serif";
+  ctx.textAlign = "left"; ctx.fillText("SCORE " + S.score, 14, 34);
+  ctx.textAlign = "center";
+  ctx.fillStyle = S.combo > 1 ? "#ffd94d" : "#b6ff5e";
+  ctx.fillText("x" + S.combo, WW / 2, 34);
+  ctx.textAlign = "right";
+  ctx.fillStyle = S.timeLeft <= 10 ? "#ff5566" : "#ffffff";
+  ctx.fillText(Math.ceil(S.timeLeft) + "s", WW - 14, 34);
+  ctx.textAlign = "left"; ctx.font = "22px 'Segoe UI',system-ui,sans-serif";
+  var hearts = "";
+  for (var i = 0; i < L.MAX_HEARTS; i++) hearts += i < S.hearts ? "❤" : "♡";
+  ctx.fillStyle = "#ff5566"; ctx.fillText(hearts, 14, 64);
+  ctx.textAlign = "right"; ctx.fillStyle = "#b6ff5e"; ctx.font = "15px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("BEST " + S.best, WW - 14, 64);
+  ctx.restore();
+}
+function drawTitle() {
+  ctx.save();
+  ctx.fillStyle = "rgba(5,6,15,0.78)";
+  ctx.fillRect(0, 0, WW, L.H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#7fe7ff"; ctx.font = "bold 54px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("NEON", WW / 2, 240);
+  ctx.fillStyle = "#ff8fa0";
+  ctx.fillText("FIREWORKS", WW / 2, 300);
+  ctx.fillStyle = "#b6ff5e"; ctx.font = "bold 22px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("60 seconds of fireworks chaos", WW / 2, 342);
+  ctx.fillStyle = "#ffffff"; ctx.font = "19px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("Drag to slide the launcher", WW / 2, 408);
+  ctx.fillText("Tap LAUNCH (or Space) to fire a rocket", WW / 2, 438);
+  ctx.fillText("Tap BURST (or the sky) to detonate it", WW / 2, 468);
+  ctx.fillText("Stars 100 x combo · golden 5x", WW / 2, 498);
+  ctx.fillText("Never burst inside a storm cloud!", WW / 2, 528);
+  ctx.fillStyle = "#ffd94d"; ctx.font = "bold 26px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("TAP TO START", WW / 2, 596);
+  if (S.best > 0) {
+    ctx.fillStyle = "#b6ff5e"; ctx.font = "18px 'Segoe UI',system-ui,sans-serif";
+    ctx.fillText("BEST " + S.best, WW / 2, 644);
+  }
+  ctx.restore();
+}
+function drawOver() {
+  ctx.save();
+  ctx.fillStyle = "rgba(5,6,15,0.82)";
+  ctx.fillRect(0, 0, WW, L.H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#7fe7ff"; ctx.font = "bold 46px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("SHOW'S OVER", WW / 2, 280);
+  ctx.fillStyle = "#ffffff"; ctx.font = "bold 34px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("SCORE " + S.score, WW / 2, 350);
+  ctx.fillStyle = "#b6ff5e"; ctx.font = "20px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("BEST " + S.best + "  ·  STARS " + S.scored + "  ·  BURSTS " + S.bursts, WW / 2, 392);
+  if (S.flawless) {
+    ctx.fillStyle = "#ffd94d"; ctx.font = "bold 22px 'Segoe UI',system-ui,sans-serif";
+    ctx.fillText("FLAWLESS +500 — not a single fizzle!", WW / 2, 432);
+  }
+  ctx.fillStyle = "#ffd94d"; ctx.font = "bold 26px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("TAP TO LAUNCH AGAIN", WW / 2, 510);
+  ctx.restore();
+}
+function drawFloats() {
+  ctx.save();
+  ctx.textAlign = "center"; ctx.font = "bold 22px 'Segoe UI',system-ui,sans-serif";
+  for (var i = 0; i < floats.length; i++) {
+    var f = floats[i];
+    ctx.globalAlpha = 1 - f.t / 1.1;
+    ctx.fillStyle = f.col;
+    ctx.fillText(f.txt, f.x, f.y);
+  }
+  ctx.restore();
+}
+function draw() {
+  ctx.setTransform(dpr * scale, 0, 0, dpr * scale, dpr * ox, dpr * oy);
+  if (shake > 0) ctx.translate(rand(-shake, shake), rand(-shake, shake));
+  // Clip to the world rect: drifting clouds and stars must not bleed
+  // into the dark letterbox margins on wide viewports.
+  ctx.save();
+  ctx.beginPath(); ctx.rect(0, 0, WW, L.H); ctx.clip();
+  drawBackground();
+  drawSkyline();
+  var i;
+  for (i = 0; i < clouds.length; i++) drawCloud(clouds[i]);
+  for (i = 0; i < stars.length; i++) drawStar(stars[i]);
+  drawRocket();
+  drawLauncher();
+  drawParts();
+  drawRings();
+  drawFloats();
+  if (S.screen === "playing") {
+    drawButton(L.burstBtnX(), "BURST", !!rocket, "#ff9d5e");
+    drawButton(L.launchBtnX(WW), "LAUNCH", !rocket && launchCd <= 0, "#2ee66b");
+  }
+  drawHUD();
+  if (S.screen === "title") drawTitle();
+  if (S.screen === "over") drawOver();
+  if (flash > 0) {
+    ctx.fillStyle = "rgba(255,60,80," + (flash * 0.4).toFixed(3) + ")";
+    ctx.fillRect(0, 0, WW, L.H);
+  }
+  ctx.restore();
+}
+
+// ---- input ----
+function toWorld(cx, cy) {
+  var r = canvas.getBoundingClientRect();
+  return { x: (cx - r.left - ox) / scale, y: (cy - r.top - oy) / scale };
+}
+function onDown(cx, cy) {
+  var w = toWorld(cx, cy);
+  if (S.screen === "title" || S.screen === "over") { startGame(); return; }
+  if (L.inLaunchButton(w.x, w.y, WW)) { launchRocket(); return; }
+  if (L.inBurstButton(w.x, w.y)) { burstRocket(); return; }
+  steering = true;
+  launcher.tx = L.clamp(w.x, L.launcherMin(), L.launcherMax(WW));
+  downX = cx; downY = cy; downT = Date.now();
+}
+function onMove(cx, cy) {
+  if (!steering) return;
+  var w = toWorld(cx, cy);
+  launcher.tx = L.clamp(w.x, L.launcherMin(), L.launcherMax(WW));
+}
+function onUp(cx, cy) {
+  if (!steering) return;
+  steering = false;
+  var moved = Math.hypot(cx - downX, cy - downY);
+  if (moved < 14 && Date.now() - downT < 350 && rocket) burstRocket();
+}
+canvas.addEventListener("pointerdown", function (e) { e.preventDefault(); onDown(e.clientX, e.clientY); });
+canvas.addEventListener("pointermove", function (e) { onMove(e.clientX, e.clientY); });
+canvas.addEventListener("pointerup", function (e) { onUp(e.clientX, e.clientY); });
+canvas.addEventListener("pointercancel", onUp);
+window.addEventListener("keydown", function (e) {
+  keys[e.key] = true;
+  if (e.key === " ") {
+    e.preventDefault();
+    if (S.screen === "playing") { if (rocket) burstRocket(); else launchRocket(); }
+    else startGame();
+  }
+  if (e.key === "Enter" && S.screen !== "playing") startGame();
+  if (e.key === "m" || e.key === "M") {
+    muted = !muted;
+    try { localStorage.setItem("neon_fireworks_mute", muted ? "1" : "0"); } catch (err) {}
+  }
+});
+window.addEventListener("keyup", function (e) { keys[e.key] = false; });
+
+// ---- debug hooks for automated checks ----
+window.__fwState = S;
+window.__fwDebug = {
+  state: function () {
+    return { screen: S.screen, score: S.score, best: S.best, combo: S.combo,
+      streak: S.streak, scored: S.scored, goldenHits: S.goldenHits,
+      bursts: S.bursts, emptyBursts: S.emptyBursts, fizzles: S.fizzles,
+      starSpawns: S.starSpawns, hearts: S.hearts, timeLeft: S.timeLeft,
+      launcher: { x: Math.round(launcher.x) },
+      rocketCount: rocket ? 1 : 0,
+      rocket: rocket ? { x: Math.round(rocket.x), y: Math.round(rocket.y), vy: Math.round(rocket.vy) } : null,
+      starCount: stars.length, cloudCount: clouds.length,
+      stars: stars.map(function (s) { return { x: Math.round(s.x), y: Math.round(s.y), golden: s.golden }; }),
+      clouds: clouds.map(function (c) { return { x: Math.round(c.x), y: Math.round(c.y), r: c.r }; }),
+      floatCount: floats.length, recentBurst: recentBurst > 0,
+      launchCd: Math.round(launchCd * 100) / 100,
+      launchReady: !rocket && launchCd <= 0, burstReady: !!rocket,
+      worldW: WW };
+  },
+  setAuto: function (b) { auto = !!b; if (auto && S.screen === "title") startGame(); },
+  parkPlayer: function () { safeT = 4; launcher.vx = 0; launcher.x = WW / 2; launcher.tx = WW / 2; },
+  setStreak: function (n) { S.streak = n; S.combo = L.comboForStreak(n); },
+  debugStar: function () {
+    var snap = this.state();
+    rocket = null; stars = []; clouds = [];
+    safeT = 4; launchCd = 0;
+    spawnStar(launcher.x, L.rocketApexY(L.LAUNCHER_Y), false, 0);
+    stars[stars.length - 1].amp = 0;
+    launchRocket();
+    return snap;
+  },
+  debugGolden: function () {
+    var snap = this.state();
+    rocket = null; stars = []; clouds = [];
+    safeT = 4; launchCd = 0;
+    spawnStar(launcher.x, L.rocketApexY(L.LAUNCHER_Y), true, 0);
+    stars[stars.length - 1].amp = 0;
+    launchRocket();
+    return snap;
+  },
+  debugCloudFizzle: function () {
+    var snap = this.state();
+    rocket = null; stars = []; clouds = [];
+    safeT = 4; launchCd = 0;
+    spawnCloud(launcher.x, L.rocketApexY(L.LAUNCHER_Y), 0);
+    clouds[clouds.length - 1].r = 46;
+    launchRocket();
+    return snap;
+  },
+  debugEmptyBurst: function () {
+    var snap = this.state();
+    rocket = null; stars = []; clouds = [];
+    safeT = 4; launchCd = 0;
+    launchRocket();
+    return snap;
+  }
+};
+
+// ---- main loop ----
+var last = 0;
+function frame(ts) {
+  var dt = Math.min(0.05, (ts - last) / 1000 || 0.016);
+  last = ts;
+  update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+if (window.location.search.indexOf("auto=1") !== -1) {
+  auto = true;
+  startGame();
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
