@@ -1,0 +1,703 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Neon Skate — Day 72</title>
+<meta name="description" content="Neon Skate — 60 seconds of ice-skating chaos! Drag to steer your skater — ice glide means momentum carries you, so carve wide arcs to scoop up glowing stars for 100 x combo, chain 4 pickups to raise it to x5, golden stars pay 5x. Dodge the cracks in the ice!">
+<script data-goatcounter="https://raymartin.goatcounter.com/count" async src="//gc.zgo.at/count.js"></script>
+<style>
+html,body{overflow:hidden;position:fixed;width:100%;overscroll-behavior:none}
+html,body{height:100%;margin:0;padding:0;background:#05060f;touch-action:none;-webkit-user-select:none;user-select:none;font-family:'Segoe UI',system-ui,sans-serif}
+#c{position:fixed;inset:0;display:block;touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+/* Neon Skate — Day 72. A 60-second ice-skating game.
+   Drag (or arrow keys) to steer your skater. Ice glide: steering applies
+   acceleration and velocity persists with very low friction, so the skater
+   keeps sliding — carve wide arcs and plan your turns. Skate over glowing
+   stars to collect them: each pays 100 x combo; 4 chained pickups raise
+   the combo x1->x5. Every 6th star spawned is GOLDEN (5x). Cracks drift
+   across the ice — skate over one and you fall: -1 heart, combo reset,
+   brief invulnerability. 3 hearts; hearts-out ends the game early.
+   60s timer; flawless (no hearts lost) +500. Best score persisted. */
+if (typeof document !== "undefined") {
+  document.addEventListener("touchmove", function (e) { e.preventDefault(); }, { passive: false });
+}
+
+//LOGIC-START
+var SkateLogic = (function () {
+  var W = 480, H = 800;
+  var GAME_TIME = 60, MAX_HEARTS = 3;
+  var HUD_H = 76;
+  var SKATER_R = 16, SKATER_X0 = 240, SKATER_Y0 = 480;
+  var ACCEL = 1700, MAX_SPEED = 480, FRICTION = 0.55;
+  var STAR_POINTS = 100, STAR_R = 12, STAR_LIFE = 9;
+  var CRACK_R_MIN = 28, CRACK_R_MAX = 42;
+  var FLAWLESS_BONUS = 500;
+  var RINK_TOP = 110, RINK_BOTTOM = 760;
+
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  // WIDE PLAYFIELD: world width scales with the viewport on wide screens
+  // (min 480 so mobile is unchanged), like Neon Plinko.
+  function computeWorld(vw) {
+    var w = Math.round(vw * 0.92);
+    if (w < 480) w = 480;
+    if (w > 1120) w = 1120;
+    return { w: w, h: 800 };
+  }
+  function rinkLeft() { return 24; }
+  function rinkRight(w) { return w - 24; }
+  function makeState() {
+    return { screen: "title", score: 0, best: 0, combo: 1, streak: 0,
+      scored: 0, goldenHits: 0, cracksHit: 0,
+      starSpawns: 0, hearts: MAX_HEARTS, timeLeft: GAME_TIME,
+      flawless: false };
+  }
+  // combo: +1 every 4 consecutive star pickups, capped at x5.
+  function comboForStreak(streak) {
+    var c = 1 + Math.floor(streak / 4);
+    return c > 5 ? 5 : c;
+  }
+  function scorePoints(base, combo, golden) {
+    return base * combo * (golden ? 5 : 1);
+  }
+  // every 6th star spawned is golden (visibly gold, pays 5x).
+  function isGoldenSpawn(n) { return n > 0 && n % 6 === 0; }
+  // ice-glide steering: accelerate toward the input direction, then apply
+  // very low friction so momentum carries the skater (the ice feel).
+  // input is a unit-ish vector {x,y}; returns the new velocity.
+  function steerVel(vx, vy, ix, iy, dt) {
+    var nvx = vx + ACCEL * ix * dt;
+    var nvy = vy + ACCEL * iy * dt;
+    var damp = Math.exp(-FRICTION * dt);
+    nvx *= damp; nvy *= damp;
+    var sp = Math.sqrt(nvx * nvx + nvy * nvy);
+    if (sp > MAX_SPEED) { nvx = nvx / sp * MAX_SPEED; nvy = nvy / sp * MAX_SPEED; }
+    return { vx: nvx, vy: nvy };
+  }
+  // unit-ish steering input from a target point: direction scaled by how
+  // far away the target is (dead zone inside 10px).
+  function steerInput(px, py, tx, ty) {
+    var dx = tx - px, dy = ty - py;
+    var d = Math.sqrt(dx * dx + dy * dy);
+    if (d < 10) return { x: 0, y: 0 };
+    var s = Math.min(1, d / 80);
+    return { x: dx / d * s, y: dy / d * s };
+  }
+  // a star is collected when the skater's centre is within star r + skater r.
+  function starCollected(sx, sy, st) {
+    var dx = st.x - sx, dy = st.y - sy;
+    var rr = st.r + SKATER_R;
+    return dx * dx + dy * dy <= rr * rr;
+  }
+  // a crack is hit when the skater's centre is within crack r + skater r - 4
+  // (the crack's dark edge is a little forgiving).
+  function crackHit(sx, sy, cr) {
+    var dx = cr.x - sx, dy = cr.y - sy;
+    var rr = cr.r + SKATER_R - 4;
+    return dx * dx + dy * dy <= rr * rr;
+  }
+  // star spawn interval tightens 0.85s -> 0.45s over the 60s.
+  function starInterval(t) { return Math.max(0.45, 0.85 - t * 0.007); }
+  // crack spawn interval tightens 3.6s -> 2.2s over the 60s.
+  function crackInterval(t) { return Math.max(2.2, 3.6 - t * 0.02); }
+  return { W: W, H: H, GAME_TIME: GAME_TIME, MAX_HEARTS: MAX_HEARTS,
+    HUD_H: HUD_H, SKATER_R: SKATER_R, SKATER_X0: SKATER_X0, SKATER_Y0: SKATER_Y0,
+    ACCEL: ACCEL, MAX_SPEED: MAX_SPEED, FRICTION: FRICTION,
+    STAR_POINTS: STAR_POINTS, STAR_R: STAR_R, STAR_LIFE: STAR_LIFE,
+    CRACK_R_MIN: CRACK_R_MIN, CRACK_R_MAX: CRACK_R_MAX,
+    FLAWLESS_BONUS: FLAWLESS_BONUS, RINK_TOP: RINK_TOP, RINK_BOTTOM: RINK_BOTTOM,
+    clamp: clamp, computeWorld: computeWorld,
+    rinkLeft: rinkLeft, rinkRight: rinkRight,
+    makeState: makeState, comboForStreak: comboForStreak,
+    scorePoints: scorePoints, isGoldenSpawn: isGoldenSpawn,
+    steerVel: steerVel, steerInput: steerInput,
+    starCollected: starCollected, crackHit: crackHit,
+    starInterval: starInterval, crackInterval: crackInterval };
+})();
+//LOGIC-END
+
+var L = SkateLogic;
+var canvas = document.getElementById("c");
+var ctx = canvas.getContext("2d");
+var vw = 0, vh = 0, dpr = 1, scale = 1, ox = 0, oy = 0;
+var WW = 480, WD = L.computeWorld(480);
+var S = L.makeState();
+try { S.best = parseInt(localStorage.getItem("neon_skate_best") || "0", 10) || 0; } catch (e) {}
+var skater = { x: L.SKATER_X0, y: L.SKATER_Y0, vx: 0, vy: 0, tx: L.SKATER_X0, ty: L.SKATER_Y0, angle: -Math.PI / 2 };
+var stars = [], cracks = [], floats = [], parts = [], trail = [];
+var snowflakes = [];
+for (var si = 0; si < 60; si++) snowflakes.push({ x: Math.random() * 1120, y: Math.random() * 800, r: Math.random() * 1.6 + 0.6, ph: Math.random() * 6.28, vy: Math.random() * 14 + 6 });
+var elapsed = 0, starT = 0, crackT = 0, safeT = 0;
+var shake = 0, flash = 0, auto = false, steering = false, keys = {};
+var downX = 0, downY = 0, downT = 0, recentCollect = 0;
+
+function resize() {
+  vw = window.innerWidth; vh = window.innerHeight;
+  dpr = Math.min(2, window.devicePixelRatio || 1);
+  canvas.width = vw * dpr; canvas.height = vh * dpr;
+  canvas.style.width = vw + "px"; canvas.style.height = vh + "px";
+  WD = L.computeWorld(vw);
+  if (WD.w !== WW) { WW = WD.w; }
+  scale = Math.min(vw / WW, vh / L.H);
+  ox = (vw - WW * scale) / 2; oy = (vh - L.H * scale) / 2;
+  skater.x = L.clamp(skater.x, L.rinkLeft(), L.rinkRight(WW));
+  skater.tx = L.clamp(skater.tx, L.rinkLeft(), L.rinkRight(WW));
+}
+window.addEventListener("resize", resize);
+window.addEventListener("orientationchange", resize);
+resize();
+
+var AC = null, muted = false;
+try { muted = localStorage.getItem("neon_skate_mute") === "1"; } catch (e) {}
+function ac() {
+  if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
+  if (AC && AC.state === "suspended") AC.resume();
+  return AC;
+}
+function tone(freq, dur, type, vol, slideTo) {
+  if (muted) return;
+  var a = ac(); if (!a) return;
+  var o = a.createOscillator(), g = a.createGain();
+  o.type = type || "sine"; o.frequency.setValueAtTime(freq, a.currentTime);
+  if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, a.currentTime + dur);
+  g.gain.setValueAtTime(vol || 0.12, a.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, a.currentTime + dur);
+  o.connect(g); g.connect(a.destination);
+  o.start(); o.stop(a.currentTime + dur);
+}
+function sfx(name) {
+  if (name === "collect") { tone(880, 0.09, "triangle", 0.14, 1320); }
+  else if (name === "golden") { tone(660, 0.1, "triangle", 0.14); setTimeout(function () { tone(880, 0.1, "triangle", 0.14); }, 70); setTimeout(function () { tone(1320, 0.16, "triangle", 0.14); }, 140); }
+  else if (name === "hurt") { tone(140, 0.25, "square", 0.16, 60); }
+  else if (name === "click") { tone(520, 0.07, "sine", 0.1); }
+  else if (name === "over") { tone(523, 0.15, "triangle", 0.12); setTimeout(function () { tone(659, 0.15, "triangle", 0.12); }, 150); setTimeout(function () { tone(784, 0.25, "triangle", 0.12); }, 300); }
+}
+function buzz(p) { try { if (navigator.vibrate) navigator.vibrate(p); } catch (e) {} }
+
+function rand(a, b) { return a + Math.random() * (b - a); }
+function addFloat(x, y, txt, col) { floats.push({ x: x, y: y, txt: txt, col: col, t: 0 }); }
+function burst(x, y, col, n) {
+  for (var i = 0; i < n; i++) {
+    var a = Math.random() * Math.PI * 2, sp = rand(40, 190);
+    parts.push({ x: x, y: y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, t: 0, col: col });
+  }
+}
+function scoreEvent(base, golden) {
+  var pts = L.scorePoints(base, S.combo, golden);
+  S.score += pts; S.streak++; S.combo = L.comboForStreak(S.streak); S.scored++;
+  return pts;
+}
+function fallDown() {
+  S.cracksHit++; S.hearts--; S.streak = 0; S.combo = 1;
+  safeT = 2.0; shake = 10; flash = 0.45;
+  skater.vx = -skater.vx * 0.4; skater.vy = -skater.vy * 0.4;
+  sfx("hurt"); buzz([60, 40, 80]);
+  addFloat(skater.x, skater.y - 34, "CRACK!", "#ff5566");
+  burst(skater.x, skater.y, "#7fe7ff", 12);
+  if (S.hearts <= 0) endGame();
+}
+function endGame() {
+  S.screen = "over";
+  if (S.hearts === L.MAX_HEARTS) { S.score += L.FLAWLESS_BONUS; S.flawless = true; }
+  if (S.score > S.best) {
+    S.best = S.score;
+    try { localStorage.setItem("neon_skate_best", String(S.best)); } catch (e) {}
+  }
+  sfx("over"); buzz(120);
+}
+function startGame() {
+  S = L.makeState();
+  try { S.best = parseInt(localStorage.getItem("neon_skate_best") || "0", 10) || 0; } catch (e) {}
+  skater.x = L.SKATER_X0; skater.y = L.SKATER_Y0; skater.vx = 0; skater.vy = 0;
+  skater.tx = L.SKATER_X0; skater.ty = L.SKATER_Y0;
+  stars = []; cracks = []; floats = []; parts = []; trail = [];
+  elapsed = 0; starT = 0.5; crackT = 3.0; safeT = 0;
+  spawnStar(WW * 0.25, 300, false, 0, 0);
+  spawnStar(WW * 0.5, 620, false, 0, 0);
+  spawnStar(WW * 0.75, 220, false, 0, 0);
+  spawnStar(WW * 0.5, 420, false, 0, 0);
+  S.screen = "playing";
+  sfx("click"); buzz(20);
+}
+function spawnStar(x, y, golden, vx, vy) {
+  S.starSpawns++;
+  var g = (golden === undefined) ? L.isGoldenSpawn(S.starSpawns) : !!golden;
+  var xx = (x === undefined) ? rand(40, WW - 40) : x;
+  var yy = (y === undefined) ? rand(L.RINK_TOP + 30, L.RINK_BOTTOM - 30) : y;
+  stars.push({ x: xx, y: yy, y0: yy, vx: (vx === undefined) ? rand(-16, 16) : vx,
+    vy: (vy === undefined) ? rand(-10, 10) : vy,
+    ph: Math.random() * 6.28, golden: g, t: 0, life: L.STAR_LIFE, r: L.STAR_R, amp: 7 });
+}
+function spawnCrack(x, y, vx, vy) {
+  var xx = (x === undefined) ? rand(60, WW - 60) : x;
+  var yy = (y === undefined) ? rand(L.RINK_TOP + 40, L.RINK_BOTTOM - 40) : y;
+  var seed = [];
+  for (var i = 0; i < 7; i++) seed.push(rand(-1, 1));
+  cracks.push({ x: xx, y: yy,
+    vx: (vx === undefined) ? rand(-22, 22) : vx,
+    vy: (vy === undefined) ? rand(-14, 14) : vy,
+    r: rand(L.CRACK_R_MIN, L.CRACK_R_MAX), seed: seed, ph: Math.random() * 6.28 });
+}
+function update(dt) {
+  for (var j = floats.length - 1; j >= 0; j--) {
+    floats[j].t += dt; floats[j].y -= 34 * dt;
+    if (floats[j].t > 1.1) floats.splice(j, 1);
+  }
+  for (var k = parts.length - 1; k >= 0; k--) {
+    var p = parts[k]; p.t += dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vx *= 0.98; p.vy *= 0.98;
+    if (p.t > 0.7) parts.splice(k, 1);
+  }
+  if (shake > 0) shake = Math.max(0, shake - dt * 26);
+  if (flash > 0) flash = Math.max(0, flash - dt * 1.6);
+  if (safeT > 0) safeT -= dt;
+  if (recentCollect > 0) recentCollect -= dt;
+  for (var sf = 0; sf < snowflakes.length; sf++) {
+    var fl = snowflakes[sf];
+    fl.y += fl.vy * dt;
+    fl.x += Math.sin(elapsed * 1.1 + fl.ph) * 8 * dt;
+    if (fl.y > L.H + 4) { fl.y = -4; fl.x = Math.random() * WW; }
+    if (fl.x > WW) fl.x = 0;
+  }
+  if (S.screen !== "playing") return;
+  elapsed += dt;
+  S.timeLeft = Math.max(0, L.GAME_TIME - elapsed);
+  if (S.timeLeft <= 0) { endGame(); return; }
+  // --- autopilot: nearest star, flee any crack within 100px ---
+  if (auto) {
+    var target = null, bestSc = -1e9;
+    for (var ti = 0; ti < stars.length; ti++) {
+      var st2 = stars[ti];
+      var d2 = Math.hypot(st2.x - skater.x, st2.y - skater.y);
+      var sc = (st2.golden ? 400 : 0) - d2;
+      if (sc > bestSc) { bestSc = sc; target = st2; }
+    }
+    var flee = null;
+    for (var ci = 0; ci < cracks.length; ci++) {
+      var cr2 = cracks[ci];
+      var cd = Math.hypot(cr2.x - skater.x, cr2.y - skater.y);
+      if (cd < 110) {
+        flee = { x: skater.x + (skater.x - cr2.x) * 2, y: skater.y + (skater.y - cr2.y) * 2 };
+        break;
+      }
+    }
+    if (flee) { skater.tx = L.clamp(flee.x, L.rinkLeft(), L.rinkRight(WW)); skater.ty = L.clamp(flee.y, L.RINK_TOP, L.RINK_BOTTOM); }
+    else if (target) { skater.tx = target.x; skater.ty = target.y; }
+  }
+  // --- steering: pointer target or keys ---
+  var ix = 0, iy = 0;
+  if (steering || auto) {
+    var inp = L.steerInput(skater.x, skater.y, skater.tx, skater.ty);
+    ix = inp.x; iy = inp.y;
+  } else {
+    if (keys["ArrowLeft"] || keys["a"]) ix -= 1;
+    if (keys["ArrowRight"] || keys["d"]) ix += 1;
+    if (keys["ArrowUp"] || keys["w"]) iy -= 1;
+    if (keys["ArrowDown"] || keys["s"]) iy += 1;
+    var kl = Math.hypot(ix, iy);
+    if (kl > 1) { ix /= kl; iy /= kl; }
+  }
+  var nv = L.steerVel(skater.vx, skater.vy, ix, iy, dt);
+  skater.vx = nv.vx; skater.vy = nv.vy;
+  skater.x += skater.vx * dt; skater.y += skater.vy * dt;
+  // rink walls: soft bounce.
+  if (skater.x < L.rinkLeft()) { skater.x = L.rinkLeft(); skater.vx = Math.abs(skater.vx) * 0.5; }
+  else if (skater.x > L.rinkRight(WW)) { skater.x = L.rinkRight(WW); skater.vx = -Math.abs(skater.vx) * 0.5; }
+  if (skater.y < L.RINK_TOP) { skater.y = L.RINK_TOP; skater.vy = Math.abs(skater.vy) * 0.5; }
+  else if (skater.y > L.RINK_BOTTOM) { skater.y = L.RINK_BOTTOM; skater.vy = -Math.abs(skater.vy) * 0.5; }
+  var spd = Math.hypot(skater.vx, skater.vy);
+  if (spd > 40) skater.angle = Math.atan2(skater.vy, skater.vx);
+  // skate trail (fading ice marks).
+  trail.push({ x: skater.x, y: skater.y, t: 0 });
+  if (trail.length > 26) trail.shift();
+  for (var tr = trail.length - 1; tr >= 0; tr--) {
+    trail[tr].t += dt;
+    if (trail[tr].t > 0.9) trail.splice(tr, 1);
+  }
+  // --- spawns (suspended while safeT) ---
+  if (safeT <= 0) {
+    starT -= dt; crackT -= dt;
+    if (starT <= 0 && stars.length < 12) {
+      starT = L.starInterval(elapsed);
+      if (stars.length > 0 && Math.random() < 0.4) {
+        var anchor = stars[Math.floor(Math.random() * stars.length)];
+        spawnStar(L.clamp(anchor.x + rand(-80, 80), 40, WW - 40),
+          L.clamp(anchor.y + rand(-60, 60), L.RINK_TOP + 30, L.RINK_BOTTOM - 30));
+      } else {
+        spawnStar();
+      }
+    }
+    if (crackT <= 0 && cracks.length < 4) {
+      crackT = L.crackInterval(elapsed);
+      spawnCrack();
+    }
+  }
+  // --- stars: drift, bob, age out, collect ---
+  for (var a = stars.length - 1; a >= 0; a--) {
+    var st3 = stars[a];
+    st3.t += dt;
+    st3.x += st3.vx * dt;
+    st3.y += st3.vy * dt;
+    if (st3.x < 30) { st3.x = 30; st3.vx = Math.abs(st3.vx); }
+    else if (st3.x > WW - 30) { st3.x = WW - 30; st3.vx = -Math.abs(st3.vx); }
+    if (st3.y < L.RINK_TOP + 20) { st3.y = L.RINK_TOP + 20; st3.vy = Math.abs(st3.vy); }
+    else if (st3.y > L.RINK_BOTTOM - 20) { st3.y = L.RINK_BOTTOM - 20; st3.vy = -Math.abs(st3.vy); }
+    if (st3.t > st3.life) { stars.splice(a, 1); continue; }
+    if (L.starCollected(skater.x, skater.y, st3)) {
+      var pts = scoreEvent(L.STAR_POINTS, st3.golden);
+      if (st3.golden) { S.goldenHits++; sfx("golden"); buzz(40); }
+      else { sfx("collect"); buzz(12); }
+      addFloat(st3.x, st3.y - 18, "+" + pts, st3.golden ? "#ffd94d" : "#ffffff");
+      burst(st3.x, st3.y, st3.golden ? "#ffd94d" : "#b6ff5e", st3.golden ? 16 : 8);
+      recentCollect = 0.8;
+      stars.splice(a, 1);
+    }
+  }
+  // --- cracks: drift, bounce off rink edges, hit ---
+  for (var b = cracks.length - 1; b >= 0; b--) {
+    var cl = cracks[b];
+    cl.x += cl.vx * dt; cl.y += cl.vy * dt;
+    if (cl.x < 40) { cl.x = 40; cl.vx = Math.abs(cl.vx); }
+    else if (cl.x > WW - 40) { cl.x = WW - 40; cl.vx = -Math.abs(cl.vx); }
+    if (cl.y < L.RINK_TOP + 30) { cl.y = L.RINK_TOP + 30; cl.vy = Math.abs(cl.vy); }
+    else if (cl.y > L.RINK_BOTTOM - 30) { cl.y = L.RINK_BOTTOM - 30; cl.vy = -Math.abs(cl.vy); }
+    if (safeT <= 0 && L.crackHit(skater.x, skater.y, cl)) {
+      fallDown();
+      cracks.splice(b, 1);
+    }
+  }
+}
+
+function drawBackground() {
+  var g = ctx.createLinearGradient(0, 0, 0, L.H);
+  g.addColorStop(0, "#04101f"); g.addColorStop(0.5, "#0a2440"); g.addColorStop(1, "#061a30");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, WW, L.H);
+  // ice sheen.
+  var sheen = ctx.createLinearGradient(0, L.RINK_TOP, WW, L.RINK_BOTTOM);
+  sheen.addColorStop(0, "rgba(127,231,255,0.10)"); sheen.addColorStop(0.5, "rgba(127,231,255,0.02)"); sheen.addColorStop(1, "rgba(127,231,255,0.08)");
+  ctx.fillStyle = sheen;
+  ctx.fillRect(0, L.RINK_TOP, WW, L.RINK_BOTTOM - L.RINK_TOP);
+  // rink markings: centre circle + lines.
+  ctx.save();
+  ctx.strokeStyle = "rgba(127,231,255,0.35)"; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.arc(WW / 2, (L.RINK_TOP + L.RINK_BOTTOM) / 2, 90, 0, Math.PI * 2); ctx.stroke();
+  ctx.beginPath(); ctx.arc(WW / 2, (L.RINK_TOP + L.RINK_BOTTOM) / 2, 12, 0, Math.PI * 2); ctx.fillStyle = "rgba(127,231,255,0.35)"; ctx.fill();
+  ctx.beginPath(); ctx.moveTo(0, L.RINK_TOP + 90); ctx.lineTo(WW, L.RINK_TOP + 90); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(0, L.RINK_BOTTOM - 90); ctx.lineTo(WW, L.RINK_BOTTOM - 90); ctx.stroke();
+  ctx.strokeStyle = "rgba(255,85,102,0.5)"; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.moveTo(0, (L.RINK_TOP + L.RINK_BOTTOM) / 2); ctx.lineTo(WW, (L.RINK_TOP + L.RINK_BOTTOM) / 2); ctx.stroke();
+  ctx.restore();
+  // falling snow.
+  ctx.save();
+  for (var i = 0; i < snowflakes.length; i++) {
+    var st = snowflakes[i];
+    if (st.x > WW) continue;
+    ctx.globalAlpha = 0.35 + 0.4 * Math.abs(Math.sin(elapsed * 1.5 + st.ph));
+    ctx.fillStyle = "#dfe9ff";
+    ctx.beginPath(); ctx.arc(st.x, st.y, st.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+}
+function drawTrail() {
+  ctx.save();
+  for (var i = 0; i < trail.length; i++) {
+    var t = trail[i];
+    ctx.globalAlpha = (1 - t.t / 0.9) * 0.35;
+    ctx.fillStyle = "#bfefff";
+    ctx.beginPath(); ctx.arc(t.x, t.y, 5, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+}
+function drawStar(st) {
+  ctx.save();
+  ctx.translate(st.x, st.y);
+  var fade = st.t > st.life - 1 ? Math.max(0, st.life - st.t) : 1;
+  ctx.globalAlpha = fade;
+  if (st.golden) {
+    var gg = ctx.createRadialGradient(0, 0, 2, 0, 0, 34);
+    gg.addColorStop(0, "rgba(255,217,77,0.55)"); gg.addColorStop(1, "rgba(255,217,77,0)");
+    ctx.fillStyle = gg;
+    ctx.beginPath(); ctx.arc(0, 0, 34, 0, Math.PI * 2); ctx.fill();
+  }
+  var tw = 0.75 + 0.25 * Math.sin(elapsed * 3 + st.ph);
+  ctx.fillStyle = st.golden ? "#ffd94d" : "#b6ff5e";
+  ctx.globalAlpha = fade * tw;
+  ctx.beginPath();
+  ctx.moveTo(0, -L.STAR_R); ctx.quadraticCurveTo(3, -3, L.STAR_R, 0);
+  ctx.quadraticCurveTo(3, 3, 0, L.STAR_R); ctx.quadraticCurveTo(-3, 3, -L.STAR_R, 0);
+  ctx.quadraticCurveTo(-3, -3, 0, -L.STAR_R);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = "#ffffff";
+  ctx.beginPath(); ctx.arc(0, 0, 3.5, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+function drawCrack(cr) {
+  ctx.save();
+  ctx.translate(cr.x, cr.y);
+  var g = ctx.createRadialGradient(0, 0, 2, 0, 0, cr.r + 14);
+  g.addColorStop(0, "rgba(2,6,16,0.95)"); g.addColorStop(0.7, "rgba(4,10,26,0.75)"); g.addColorStop(1, "rgba(4,10,26,0)");
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(0, 0, cr.r + 14, 0, Math.PI * 2); ctx.fill();
+  // jagged dark polygon.
+  ctx.fillStyle = "#020614";
+  ctx.beginPath();
+  for (var i = 0; i < 7; i++) {
+    var a = (i / 7) * Math.PI * 2;
+    var rr = cr.r * (0.55 + 0.45 * Math.abs(cr.seed[i]));
+    var px = Math.cos(a) * rr, py = Math.sin(a) * rr;
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  }
+  ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = "#7fe7ff"; ctx.lineWidth = 1.5; ctx.globalAlpha = 0.55;
+  ctx.beginPath();
+  ctx.moveTo(-cr.r * 0.6, 0);
+  ctx.lineTo(-cr.r * 0.2, -cr.r * 0.4); ctx.lineTo(cr.r * 0.1, cr.r * 0.2); ctx.lineTo(cr.r * 0.55, -cr.r * 0.3);
+  ctx.stroke();
+  ctx.restore();
+}
+function drawSkater() {
+  if (safeT > 0 && Math.floor(elapsed * 10) % 2 === 0 && S.screen === "playing") return; // invulnerability blink
+  ctx.save();
+  ctx.translate(skater.x, skater.y);
+  ctx.rotate(skater.angle);
+  var g = ctx.createRadialGradient(0, 0, 2, 0, 0, 40);
+  g.addColorStop(0, "rgba(127,231,255,0.4)"); g.addColorStop(1, "rgba(127,231,255,0)");
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(0, 0, 40, 0, Math.PI * 2); ctx.fill();
+  // scarf flowing behind.
+  ctx.strokeStyle = "#ff5566"; ctx.lineWidth = 5; ctx.lineCap = "round";
+  ctx.beginPath(); ctx.moveTo(-8, 0); ctx.quadraticCurveTo(-22, 6, -30 - Math.sin(elapsed * 8) * 4, -2); ctx.stroke();
+  // body.
+  var bg = ctx.createLinearGradient(-12, -12, 12, 12);
+  bg.addColorStop(0, "#7fe7ff"); bg.addColorStop(0.5, "#2aa7ff"); bg.addColorStop(1, "#0d5fa8");
+  ctx.fillStyle = bg;
+  ctx.beginPath(); ctx.arc(0, 0, L.SKATER_R, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 2; ctx.stroke();
+  // face / direction.
+  ctx.fillStyle = "#ffffff";
+  ctx.beginPath(); ctx.arc(7, -5, 2.5, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(7, 5, 2.5, 0, Math.PI * 2); ctx.fill();
+  // blade.
+  ctx.strokeStyle = "#dfe9ff"; ctx.lineWidth = 2.5;
+  ctx.beginPath(); ctx.moveTo(-4, -12); ctx.lineTo(10, -12); ctx.stroke();
+  ctx.restore();
+}
+function drawParts() {
+  ctx.save();
+  for (var i = 0; i < parts.length; i++) {
+    var p = parts[i];
+    ctx.globalAlpha = 1 - p.t / 0.7;
+    ctx.fillStyle = p.col;
+    ctx.beginPath(); ctx.arc(p.x, p.y, 4 - p.t * 3, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+}
+function drawHUD() {
+  ctx.save();
+  ctx.fillStyle = "rgba(5,6,15,0.72)";
+  ctx.fillRect(0, 0, WW, L.HUD_H);
+  ctx.fillStyle = "#7fe7ff";
+  ctx.fillRect(0, L.HUD_H - 2, WW, 2);
+  ctx.textBaseline = "alphabetic";
+  ctx.fillStyle = "#ffffff"; ctx.font = "bold 26px 'Segoe UI',system-ui,sans-serif";
+  ctx.textAlign = "left"; ctx.fillText("SCORE " + S.score, 14, 34);
+  ctx.textAlign = "center";
+  ctx.fillStyle = S.combo > 1 ? "#ffd94d" : "#b6ff5e";
+  ctx.fillText("x" + S.combo, WW / 2, 34);
+  ctx.textAlign = "right";
+  ctx.fillStyle = S.timeLeft <= 10 ? "#ff5566" : "#ffffff";
+  ctx.fillText(Math.ceil(S.timeLeft) + "s", WW - 14, 34);
+  ctx.textAlign = "left"; ctx.font = "22px 'Segoe UI',system-ui,sans-serif";
+  var hearts = "";
+  for (var i = 0; i < L.MAX_HEARTS; i++) hearts += i < S.hearts ? "❤" : "♡";
+  ctx.fillStyle = "#ff5566"; ctx.fillText(hearts, 14, 64);
+  ctx.textAlign = "right"; ctx.fillStyle = "#b6ff5e"; ctx.font = "15px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("BEST " + S.best, WW - 14, 64);
+  ctx.restore();
+}
+function drawTitle() {
+  ctx.save();
+  ctx.fillStyle = "rgba(5,6,15,0.78)";
+  ctx.fillRect(0, 0, WW, L.H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#7fe7ff"; ctx.font = "bold 54px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("NEON", WW / 2, 240);
+  ctx.fillStyle = "#ff8fa0";
+  ctx.fillText("SKATE", WW / 2, 300);
+  ctx.fillStyle = "#b6ff5e"; ctx.font = "bold 22px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("60 seconds of ice-skating chaos", WW / 2, 342);
+  ctx.fillStyle = "#ffffff"; ctx.font = "19px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("Drag to steer — the ice keeps you gliding!", WW / 2, 408);
+  ctx.fillText("Skate over stars: 100 x combo", WW / 2, 438);
+  ctx.fillText("Chain 4 pickups to raise it to x5", WW / 2, 468);
+  ctx.fillText("Golden stars pay 5x · cracks cost a heart", WW / 2, 498);
+  ctx.fillStyle = "#ffd94d"; ctx.font = "bold 26px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("TAP TO START", WW / 2, 596);
+  if (S.best > 0) {
+    ctx.fillStyle = "#b6ff5e"; ctx.font = "18px 'Segoe UI',system-ui,sans-serif";
+    ctx.fillText("BEST " + S.best, WW / 2, 644);
+  }
+  ctx.restore();
+}
+function drawOver() {
+  ctx.save();
+  ctx.fillStyle = "rgba(5,6,15,0.82)";
+  ctx.fillRect(0, 0, WW, L.H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#7fe7ff"; ctx.font = "bold 46px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("TIME'S UP", WW / 2, 280);
+  ctx.fillStyle = "#ffffff"; ctx.font = "bold 34px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("SCORE " + S.score, WW / 2, 350);
+  ctx.fillStyle = "#b6ff5e"; ctx.font = "20px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("BEST " + S.best + "  ·  STARS " + S.scored + "  ·  FALLS " + S.cracksHit, WW / 2, 392);
+  if (S.flawless) {
+    ctx.fillStyle = "#ffd94d"; ctx.font = "bold 22px 'Segoe UI',system-ui,sans-serif";
+    ctx.fillText("FLAWLESS +500 — not a single fall!", WW / 2, 432);
+  }
+  ctx.fillStyle = "#ffd94d"; ctx.font = "bold 26px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("TAP TO SKATE AGAIN", WW / 2, 510);
+  ctx.restore();
+}
+function drawFloats() {
+  ctx.save();
+  ctx.textAlign = "center"; ctx.font = "bold 22px 'Segoe UI',system-ui,sans-serif";
+  for (var i = 0; i < floats.length; i++) {
+    var f = floats[i];
+    ctx.globalAlpha = 1 - f.t / 1.1;
+    ctx.fillStyle = f.col;
+    ctx.fillText(f.txt, f.x, f.y);
+  }
+  ctx.restore();
+}
+function draw() {
+  ctx.setTransform(dpr * scale, 0, 0, dpr * scale, dpr * ox, dpr * oy);
+  if (shake > 0) ctx.translate(rand(-shake, shake), rand(-shake, shake));
+  // Clip to the world rect: drifting stars and cracks must not bleed
+  // into the dark letterbox margins on wide viewports.
+  ctx.save();
+  ctx.beginPath(); ctx.rect(0, 0, WW, L.H); ctx.clip();
+  drawBackground();
+  drawTrail();
+  var i;
+  for (i = 0; i < cracks.length; i++) drawCrack(cracks[i]);
+  for (i = 0; i < stars.length; i++) drawStar(stars[i]);
+  drawSkater();
+  drawParts();
+  drawFloats();
+  drawHUD();
+  if (S.screen === "title") drawTitle();
+  if (S.screen === "over") drawOver();
+  if (flash > 0) {
+    ctx.fillStyle = "rgba(255,60,80," + (flash * 0.4).toFixed(3) + ")";
+    ctx.fillRect(0, 0, WW, L.H);
+  }
+  ctx.restore();
+}
+
+// ---- input ----
+function toWorld(cx, cy) {
+  var r = canvas.getBoundingClientRect();
+  return { x: (cx - r.left - ox) / scale, y: (cy - r.top - oy) / scale };
+}
+function onDown(cx, cy) {
+  var w = toWorld(cx, cy);
+  if (S.screen === "title" || S.screen === "over") { startGame(); return; }
+  steering = true;
+  skater.tx = L.clamp(w.x, L.rinkLeft(), L.rinkRight(WW));
+  skater.ty = L.clamp(w.y, L.RINK_TOP, L.RINK_BOTTOM);
+  downX = cx; downY = cy; downT = Date.now();
+}
+function onMove(cx, cy) {
+  if (!steering) return;
+  var w = toWorld(cx, cy);
+  skater.tx = L.clamp(w.x, L.rinkLeft(), L.rinkRight(WW));
+  skater.ty = L.clamp(w.y, L.RINK_TOP, L.RINK_BOTTOM);
+}
+function onUp(cx, cy) {
+  if (!steering) return;
+  steering = false;
+}
+canvas.addEventListener("pointerdown", function (e) { e.preventDefault(); onDown(e.clientX, e.clientY); });
+canvas.addEventListener("pointermove", function (e) { onMove(e.clientX, e.clientY); });
+canvas.addEventListener("pointerup", function (e) { onUp(e.clientX, e.clientY); });
+canvas.addEventListener("pointercancel", onUp);
+window.addEventListener("keydown", function (e) {
+  keys[e.key] = true;
+  if (e.key === " " || e.key === "Enter") {
+    e.preventDefault();
+    if (S.screen !== "playing") startGame();
+  }
+  if (e.key === "m" || e.key === "M") {
+    muted = !muted;
+    try { localStorage.setItem("neon_skate_mute", muted ? "1" : "0"); } catch (err) {}
+  }
+});
+window.addEventListener("keyup", function (e) { keys[e.key] = false; });
+
+// ---- debug hooks for automated checks ----
+window.__skState = S;
+window.__skDebug = {
+  state: function () {
+    return { screen: S.screen, score: S.score, best: S.best, combo: S.combo,
+      streak: S.streak, scored: S.scored, goldenHits: S.goldenHits,
+      cracksHit: S.cracksHit,
+      starSpawns: S.starSpawns, hearts: S.hearts, timeLeft: S.timeLeft,
+      skater: { x: Math.round(skater.x), y: Math.round(skater.y),
+        vx: Math.round(skater.vx), vy: Math.round(skater.vy) },
+      starCount: stars.length, crackCount: cracks.length,
+      stars: stars.map(function (s) { return { x: Math.round(s.x), y: Math.round(s.y), golden: s.golden }; }),
+      cracks: cracks.map(function (c) { return { x: Math.round(c.x), y: Math.round(c.y), r: c.r }; }),
+      floatCount: floats.length, recentCollect: recentCollect > 0,
+      safeT: Math.round(safeT * 100) / 100,
+      worldW: WW };
+  },
+  setAuto: function (b) { auto = !!b; if (auto && S.screen === "title") startGame(); },
+  parkPlayer: function () { safeT = 4; skater.vx = 0; skater.vy = 0; skater.x = WW / 2; skater.y = 480; skater.tx = WW / 2; skater.ty = 480; },
+  setStreak: function (n) { S.streak = n; S.combo = L.comboForStreak(n); },
+  debugStar: function () {
+    var snap = this.state();
+    stars = []; cracks = [];
+    safeT = 4;
+    spawnStar(skater.x, skater.y, false, 0, 0);
+    stars[stars.length - 1].amp = 0;
+    return snap;
+  },
+  debugGolden: function () {
+    var snap = this.state();
+    stars = []; cracks = [];
+    safeT = 4;
+    spawnStar(skater.x, skater.y, true, 0, 0);
+    stars[stars.length - 1].amp = 0;
+    return snap;
+  },
+  debugCrack: function () {
+    var snap = this.state();
+    stars = []; cracks = [];
+    safeT = 0;
+    spawnCrack(skater.x, skater.y, 0, 0);
+    return snap;
+  }
+};
+
+// ---- main loop ----
+var last = 0;
+function frame(ts) {
+  var dt = Math.min(0.05, (ts - last) / 1000 || 0.016);
+  last = ts;
+  update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+if (window.location.search.indexOf("auto=1") !== -1) {
+  auto = true;
+  startGame();
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
