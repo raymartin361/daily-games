@@ -1,0 +1,707 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Neon Tightrope — Day 74</title>
+<meta name="description" content="Neon Tightrope — 60 seconds of high-wire balance chaos! Tap LEFT / RIGHT to lean and keep the walker upright on the rope. Grab stars for 100 x combo, chain 4 to raise it to x5, golden stars pay 5x. Wind gusts will shove you — a fall costs a heart.">
+<script data-goatcounter="https://raymartin.goatcounter.com/count" async src="//gc.zgo.at/count.js"></script>
+<style>
+html,body{overflow:hidden;position:fixed;width:100%;overscroll-behavior:none}
+html,body{height:100%;margin:0;padding:0;background:#05060f;touch-action:none;-webkit-user-select:none;user-select:none;font-family:'Segoe UI',system-ui,sans-serif}
+#c{position:fixed;inset:0;display:block;touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+/* Neon Tightrope — Day 74. A 60-second high-wire balance game.
+   The walker strides along an endless neon rope. Sway builds on its own
+   (a wobble that grows over the minute) and wind gusts shove it hard.
+   TAP / HOLD the LEFT or RIGHT half of the screen (or Arrow keys) to
+   lean that way and fight the sway. |sway| past 38 degrees = a fall:
+   -1 heart, combo reset. Stars drift along the rope into the walker:
+   +100 x combo; 4 chained stars raise the combo x1->x5. Every 6th star
+   is GOLDEN (5x). 3 hearts; hearts-out ends the game early.
+   60s timer; flawless (no falls) +500. Best score persisted.
+   Space starts / restarts. */
+if (typeof document !== "undefined") {
+  document.addEventListener("touchmove", function (e) { e.preventDefault(); }, { passive: false });
+}
+
+//LOGIC-START
+var TightropeLogic = (function () {
+  var W = 480, H = 800;
+  var GAME_TIME = 60, MAX_HEARTS = 3;
+  var HUD_H = 76;
+  var ROPE_Y = 560;
+  var WALKER_X_FRAC = 0.38;
+  var SWAY_LIMIT = 38;
+  var SWAY_V_MAX = 140;
+  var LEAN_ACCEL = 240;
+  var LEAN_IMPULSE = 45;
+  var WOBBLE0 = 16, WOBBLE_RAMP = 0.3;
+  var WOBBLE_FREQ = 2.1;
+  var DAMPING = 1.1;
+  var STAR_EVERY = 1.05;
+  var STAR_POINTS = 100;
+  var GOLD_EVERY_STAR = 6;
+  var FLAWLESS_BONUS = 500;
+  var INVULN_TIME = 1.6;
+  var SCROLL0 = 90, SCROLL_RAMP = 1.3;
+  var COLLECT_DX = 40, COLLECT_DY = 80;
+  var GUST_EVERY_MIN = 6, GUST_EVERY_MAX = 9, GUST_WARN = 1.0, GUST_LASTS = 2.0;
+  var GUST_MIN = 45, GUST_MAX = 70;
+
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  // WIDE PLAYFIELD: world width scales with the viewport on wide screens
+  // (min 480 so mobile is unchanged), like Neon Plinko.
+  function computeWorld(vw) {
+    var w = Math.round(vw * 0.92);
+    if (w < 480) w = 480;
+    if (w > 1120) w = 1120;
+    return { w: w, h: 800 };
+  }
+  function makeState() {
+    return { screen: "title", score: 0, best: 0, combo: 1, streak: 0,
+      stars: 0, goldenStars: 0, falls: 0, leans: 0,
+      hearts: MAX_HEARTS, timeLeft: GAME_TIME,
+      flawless: false };
+  }
+  // combo: +1 every 4 consecutive stars without a fall, capped at x5.
+  function comboForStreak(streak) {
+    var c = 1 + Math.floor(streak / 4);
+    return c > 5 ? 5 : c;
+  }
+  function scorePoints(base, combo, golden) {
+    return base * combo * (golden ? 5 : 1);
+  }
+  // wobble amplitude grows 16 -> 34 deg/s^2 over the 60s.
+  function wobbleAmpAt(t) { return WOBBLE0 + WOBBLE_RAMP * t; }
+  // wobble acceleration at elapsed time t (sinusoidal sway).
+  function wobbleAccel(t) { return Math.sin(t * WOBBLE_FREQ) * wobbleAmpAt(t); }
+  // world scroll speed ramps 90 -> 168 px/s over the 60s.
+  function scrollSpeedAt(t) { return SCROLL0 + SCROLL_RAMP * t; }
+  // one physics step for the sway: damping + accel, velocity clamped.
+  // Returns {sway, swayV} in degrees.
+  function swayStep(sway, swayV, accel, dt) {
+    var nv = swayV + accel * dt;
+    nv *= (1 - DAMPING * dt);
+    if (nv > SWAY_V_MAX) nv = SWAY_V_MAX;
+    if (nv < -SWAY_V_MAX) nv = -SWAY_V_MAX;
+    return { sway: sway + nv * dt, swayV: nv };
+  }
+  function isFall(sway) { return Math.abs(sway) > SWAY_LIMIT; }
+  // star collection: star drifts into the walker (walker chest ~y 505).
+  function starCollected(star, wx) {
+    return Math.abs(star.x - wx) < COLLECT_DX && Math.abs(star.y - 505) < COLLECT_DY;
+  }
+  function isGoldenStar(starIndex) { return starIndex > 0 && starIndex % GOLD_EVERY_STAR === 0; }
+  return { W: W, H: H, GAME_TIME: GAME_TIME, MAX_HEARTS: MAX_HEARTS,
+    HUD_H: HUD_H, ROPE_Y: ROPE_Y, WALKER_X_FRAC: WALKER_X_FRAC,
+    SWAY_LIMIT: SWAY_LIMIT, SWAY_V_MAX: SWAY_V_MAX,
+    LEAN_ACCEL: LEAN_ACCEL, LEAN_IMPULSE: LEAN_IMPULSE,
+    WOBBLE0: WOBBLE0, WOBBLE_RAMP: WOBBLE_RAMP, WOBBLE_FREQ: WOBBLE_FREQ,
+    DAMPING: DAMPING, STAR_EVERY: STAR_EVERY, STAR_POINTS: STAR_POINTS,
+    GOLD_EVERY_STAR: GOLD_EVERY_STAR, FLAWLESS_BONUS: FLAWLESS_BONUS,
+    INVULN_TIME: INVULN_TIME, SCROLL0: SCROLL0, SCROLL_RAMP: SCROLL_RAMP,
+    COLLECT_DX: COLLECT_DX, COLLECT_DY: COLLECT_DY,
+    GUST_EVERY_MIN: GUST_EVERY_MIN, GUST_EVERY_MAX: GUST_EVERY_MAX,
+    GUST_WARN: GUST_WARN, GUST_LASTS: GUST_LASTS,
+    GUST_MIN: GUST_MIN, GUST_MAX: GUST_MAX,
+    clamp: clamp, computeWorld: computeWorld,
+    makeState: makeState, comboForStreak: comboForStreak,
+    scorePoints: scorePoints, wobbleAmpAt: wobbleAmpAt,
+    wobbleAccel: wobbleAccel, scrollSpeedAt: scrollSpeedAt,
+    swayStep: swayStep, isFall: isFall,
+    starCollected: starCollected, isGoldenStar: isGoldenStar };
+})();
+//LOGIC-END
+
+var L = TightropeLogic;
+var canvas = document.getElementById("c");
+var ctx = canvas.getContext("2d");
+var vw = 0, vh = 0, dpr = 1, scale = 1, ox = 0, oy = 0;
+var WW = 480, WD = L.computeWorld(480);
+var S = L.makeState();
+try { S.best = parseInt(localStorage.getItem("neon_tightrope_best") || "0", 10) || 0; } catch (e) {}
+var stars = [], floats = [], parts = [], streaks = [];
+var motes = [];
+for (var mi = 0; mi < 50; mi++) motes.push({ x: Math.random() * 1120, y: Math.random() * 800, r: Math.random() * 1.8 + 0.6, ph: Math.random() * 6.28, vy: Math.random() * 10 + 4 });
+var elapsed = 0, sway = 0, swayV = 0, invuln = 0;
+var starT = 0.6, starIndex = 0;
+var gustT = 6, gustWarnT = 0, gustActiveT = 0, gustDir = 1, gustStr = 55;
+var holdDir = 0, walkPhase = 0;
+var shake = 0, flash = 0, auto = false, keys = {};
+var recentCollect = 0;
+var skyline = [];
+(function () {
+  var x = 0;
+  while (x < 1120) {
+    var bw = 46 + Math.random() * 70;
+    skyline.push({ x: x, w: bw, h: 60 + Math.random() * 130, lit: Math.random() < 0.7 });
+    x += bw + 6 + Math.random() * 20;
+  }
+})();
+
+function resize() {
+  vw = window.innerWidth; vh = window.innerHeight;
+  dpr = Math.min(2, window.devicePixelRatio || 1);
+  canvas.width = vw * dpr; canvas.height = vh * dpr;
+  canvas.style.width = vw + "px"; canvas.style.height = vh + "px";
+  WD = L.computeWorld(vw);
+  if (WD.w !== WW) { WW = WD.w; }
+  scale = Math.min(vw / WW, vh / L.H);
+  ox = (vw - WW * scale) / 2; oy = (vh - L.H * scale) / 2;
+}
+window.addEventListener("resize", resize);
+window.addEventListener("orientationchange", resize);
+resize();
+
+var AC = null, muted = false;
+try { muted = localStorage.getItem("neon_tightrope_mute") === "1"; } catch (e) {}
+function ac() {
+  if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
+  if (AC && AC.state === "suspended") AC.resume();
+  return AC;
+}
+function tone(freq, dur, type, vol, slideTo) {
+  if (muted) return;
+  var a = ac(); if (!a) return;
+  var o = a.createOscillator(), g = a.createGain();
+  o.type = type || "sine"; o.frequency.setValueAtTime(freq, a.currentTime);
+  if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, a.currentTime + dur);
+  g.gain.setValueAtTime(vol || 0.12, a.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, a.currentTime + dur);
+  o.connect(g); g.connect(a.destination);
+  o.start(); o.stop(a.currentTime + dur);
+}
+function sfx(name) {
+  if (name === "star") { tone(660, 0.09, "triangle", 0.13, 990); }
+  else if (name === "golden") { tone(660, 0.1, "triangle", 0.14); setTimeout(function () { tone(880, 0.1, "triangle", 0.14); }, 70); setTimeout(function () { tone(1320, 0.16, "triangle", 0.14); }, 140); }
+  else if (name === "fall") { tone(220, 0.35, "square", 0.16, 55); }
+  else if (name === "gust") { tone(300, 0.3, "sawtooth", 0.05, 700); }
+  else if (name === "click") { tone(520, 0.07, "sine", 0.1); }
+  else if (name === "over") { tone(523, 0.15, "triangle", 0.12); setTimeout(function () { tone(659, 0.15, "triangle", 0.12); }, 150); setTimeout(function () { tone(784, 0.25, "triangle", 0.12); }, 300); }
+}
+function buzz(p) { try { if (navigator.vibrate) navigator.vibrate(p); } catch (e) {} }
+
+function rand(a, b) { return a + Math.random() * (b - a); }
+function addFloat(x, y, txt, col) { floats.push({ x: x, y: y, txt: txt, col: col, t: 0 }); }
+function burst(x, y, col, n) {
+  for (var i = 0; i < n; i++) {
+    var a = Math.random() * Math.PI * 2, sp = rand(40, 190);
+    parts.push({ x: x, y: y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, t: 0, col: col });
+  }
+}
+function walkerX() { return WW * L.WALKER_X_FRAC; }
+function spawnStar() {
+  starIndex++;
+  var golden = L.isGoldenStar(starIndex);
+  stars.push({ x: WW + 30, y: rand(470, 570), golden: golden,
+    ph: Math.random() * 6.28, spin: rand(1, 3) });
+}
+function collectStar(i) {
+  var st = stars[i];
+  var golden = st.golden;
+  var pts = L.scorePoints(L.STAR_POINTS, S.combo, golden);
+  S.score += pts; S.stars++; S.streak++; S.combo = L.comboForStreak(S.streak);
+  if (golden) S.goldenStars++;
+  if (golden) { sfx("golden"); buzz(40); } else { sfx("star"); buzz(12); }
+  addFloat(st.x, st.y - 26, "+" + pts, golden ? "#ffd94d" : "#ffffff");
+  burst(st.x, st.y, golden ? "#ffd94d" : "#7fe7ff", golden ? 16 : 8);
+  recentCollect = 0.8;
+  stars.splice(i, 1);
+}
+function fall() {
+  S.falls++; S.hearts--; S.streak = 0; S.combo = 1;
+  sway = 0; swayV = 0; invuln = L.INVULN_TIME;
+  shake = 10; flash = 0.45;
+  sfx("fall"); buzz([60, 40, 80]);
+  addFloat(walkerX(), L.ROPE_Y - 130, "FELL!", "#ff5566");
+  burst(walkerX(), L.ROPE_Y - 40, "#ff8cd1", 16);
+  if (S.hearts <= 0) endGame();
+}
+function endGame() {
+  S.screen = "over";
+  if (S.hearts === L.MAX_HEARTS) { S.score += L.FLAWLESS_BONUS; S.flawless = true; }
+  if (S.score > S.best) {
+    S.best = S.score;
+    try { localStorage.setItem("neon_tightrope_best", String(S.best)); } catch (e) {}
+  }
+  sfx("over"); buzz(120);
+}
+function startGame() {
+  S = L.makeState();
+  try { S.best = parseInt(localStorage.getItem("neon_tightrope_best") || "0", 10) || 0; } catch (e) {}
+  stars = []; floats = []; parts = []; streaks = [];
+  elapsed = 0; sway = 0; swayV = 0; invuln = 0;
+  starT = 0.6; starIndex = 0;
+  gustT = 6; gustWarnT = 0; gustActiveT = 0; gustDir = 1; gustStr = 55;
+  holdDir = 0; walkPhase = 0; recentCollect = 0;
+  S.screen = "playing";
+  sfx("click"); buzz(20);
+}
+function lean(dir) {
+  // One tap = one corrective impulse toward that side.
+  swayV += dir * L.LEAN_IMPULSE;
+  S.leans++;
+  buzz(8);
+}
+function update(dt) {
+  for (var j = floats.length - 1; j >= 0; j--) {
+    floats[j].t += dt; floats[j].y -= 34 * dt;
+    if (floats[j].t > 1.1) floats.splice(j, 1);
+  }
+  for (var k = parts.length - 1; k >= 0; k--) {
+    var p = parts[k]; p.t += dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vx *= 0.98; p.vy *= 0.98;
+    if (p.t > 0.7) parts.splice(k, 1);
+  }
+  for (var q = streaks.length - 1; q >= 0; q--) {
+    streaks[q].t += dt; streaks[q].x += streaks[q].vx * dt;
+    if (streaks[q].t > 0.5) streaks.splice(q, 1);
+  }
+  if (shake > 0) shake = Math.max(0, shake - dt * 26);
+  if (flash > 0) flash = Math.max(0, flash - dt * 1.6);
+  if (recentCollect > 0) recentCollect -= dt;
+  walkPhase += dt;
+  for (var mi2 = 0; mi2 < motes.length; mi2++) {
+    var mo = motes[mi2];
+    mo.y += mo.vy * dt;
+    mo.x += Math.sin(elapsed * 1.1 + mo.ph) * 8 * dt;
+    if (mo.y > L.H + 4) { mo.y = -4; mo.x = Math.random() * WW; }
+    if (mo.x > WW) mo.x = 0;
+  }
+  if (S.screen !== "playing") return;
+  elapsed += dt;
+  S.timeLeft = Math.max(0, L.GAME_TIME - elapsed);
+  if (S.timeLeft <= 0) { endGame(); return; }
+  if (invuln > 0) invuln -= dt;
+
+  // --- autopilot: PD controller steering sway back to 0 ---
+  var effHold = holdDir;
+  if (auto) {
+    var acc = -(sway * 8 + swayV * 2);
+    effHold = acc > 20 ? 1 : (acc < -20 ? -1 : 0);
+    if (effHold !== 0) swayV += effHold * L.LEAN_ACCEL * dt * 0.9;
+  } else if (effHold !== 0) {
+    swayV += effHold * L.LEAN_ACCEL * dt;
+  }
+
+  // --- wind gusts: telegraphed, then a 2s shove ---
+  if (gustActiveT > 0) {
+    gustActiveT -= dt;
+    var ga = gustDir * gustStr;
+    for (var gi = 0; gi < 3; gi++) {
+      streaks.push({ x: gustDir > 0 ? -10 : WW + 10, y: rand(300, 640),
+        vx: gustDir * rand(500, 800), t: 0 });
+    }
+    var step = L.swayStep(sway, swayV, L.wobbleAccel(elapsed) + ga, dt);
+    sway = step.sway; swayV = step.swayV;
+  } else if (gustWarnT > 0) {
+    gustWarnT -= dt;
+    if (gustWarnT <= 0) { gustActiveT = L.GUST_LASTS; sfx("gust"); }
+    var step2 = L.swayStep(sway, swayV, L.wobbleAccel(elapsed), dt);
+    sway = step2.sway; swayV = step2.swayV;
+  } else {
+    gustT -= dt;
+    if (gustT <= 0) {
+      gustT = rand(L.GUST_EVERY_MIN, L.GUST_EVERY_MAX);
+      gustDir = Math.random() < 0.5 ? -1 : 1;
+      gustStr = rand(L.GUST_MIN, L.GUST_MAX) + elapsed * 0.3;
+      gustWarnT = L.GUST_WARN;
+    }
+    var step3 = L.swayStep(sway, swayV, L.wobbleAccel(elapsed), dt);
+    sway = step3.sway; swayV = step3.swayV;
+  }
+  // --- invulnerability: sway eases back to upright, no fall ---
+  if (invuln > 0) {
+    sway *= Math.max(0, 1 - 4 * dt);
+    swayV *= Math.max(0, 1 - 4 * dt);
+  } else if (L.isFall(sway)) {
+    fall();
+    if (S.screen !== "playing") return;
+  }
+
+  // --- stars drift in along the rope and are collected at the walker ---
+  starT -= dt;
+  if (starT <= 0) { starT = L.STAR_EVERY; spawnStar(); }
+  var scroll = L.scrollSpeedAt(elapsed);
+  var wx = walkerX();
+  for (var si = stars.length - 1; si >= 0; si--) {
+    var st = stars[si];
+    st.x -= scroll * dt;
+    st.ph += st.spin * dt;
+    if (L.starCollected(st, wx)) { collectStar(si); continue; }
+    if (st.x < -30) stars.splice(si, 1);
+  }
+}
+
+function drawBackground() {
+  var g = ctx.createLinearGradient(0, 0, 0, L.H);
+  g.addColorStop(0, "#0b0620"); g.addColorStop(0.55, "#1a0b33"); g.addColorStop(1, "#0a0618");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, WW, L.H);
+  // moon.
+  ctx.save();
+  var mg = ctx.createRadialGradient(WW * 0.82, 110, 4, WW * 0.82, 110, 70);
+  mg.addColorStop(0, "rgba(255,244,200,0.9)"); mg.addColorStop(0.35, "rgba(255,244,200,0.25)"); mg.addColorStop(1, "rgba(255,244,200,0)");
+  ctx.fillStyle = mg;
+  ctx.beginPath(); ctx.arc(WW * 0.82, 110, 70, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#fff4c8";
+  ctx.beginPath(); ctx.arc(WW * 0.82, 110, 26, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+  // city skyline silhouettes along the bottom.
+  ctx.save();
+  for (var i = 0; i < skyline.length; i++) {
+    var b = skyline[i];
+    if (b.x > WW) continue;
+    ctx.fillStyle = "#0d0722";
+    ctx.fillRect(b.x, L.H - b.h, b.w, b.h);
+    if (b.lit) {
+      ctx.fillStyle = "rgba(255,217,77,0.5)";
+      ctx.fillRect(b.x + b.w * 0.25, L.H - b.h + 14, 5, 6);
+      ctx.fillRect(b.x + b.w * 0.6, L.H - b.h + 30, 5, 6);
+    }
+  }
+  ctx.restore();
+  // floating dust motes.
+  ctx.save();
+  for (var i2 = 0; i2 < motes.length; i2++) {
+    var st2 = motes[i2];
+    if (st2.x > WW) continue;
+    ctx.globalAlpha = 0.3 + 0.4 * Math.abs(Math.sin(elapsed * 1.5 + st2.ph));
+    ctx.fillStyle = "#e8d5ff";
+    ctx.beginPath(); ctx.arc(st2.x, st2.y, st2.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+}
+function drawRope() {
+  // two anchor poles at the world edges with flags.
+  ctx.save();
+  ctx.strokeStyle = "#7fe7ff"; ctx.lineWidth = 5; ctx.lineCap = "round";
+  ctx.beginPath(); ctx.moveTo(8, L.ROPE_Y + 130); ctx.lineTo(8, L.ROPE_Y - 26); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(WW - 8, L.ROPE_Y + 130); ctx.lineTo(WW - 8, L.ROPE_Y - 26); ctx.stroke();
+  ctx.fillStyle = "#ff8cd1";
+  ctx.beginPath(); ctx.moveTo(8, L.ROPE_Y - 26); ctx.lineTo(34, L.ROPE_Y - 18); ctx.lineTo(8, L.ROPE_Y - 10); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(WW - 8, L.ROPE_Y - 26); ctx.lineTo(WW - 34, L.ROPE_Y - 18); ctx.lineTo(WW - 8, L.ROPE_Y - 10); ctx.closePath(); ctx.fill();
+  // the rope itself, with a gentle sag.
+  var rg = ctx.createLinearGradient(0, L.ROPE_Y - 4, 0, L.ROPE_Y + 4);
+  rg.addColorStop(0, "#ffd94d"); rg.addColorStop(0.5, "#ff8cd1"); rg.addColorStop(1, "#7fe7ff");
+  ctx.strokeStyle = rg; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.moveTo(0, L.ROPE_Y);
+  ctx.quadraticCurveTo(WW / 2, L.ROPE_Y + 14, WW, L.ROPE_Y); ctx.stroke();
+  ctx.restore();
+}
+function drawStar(st) {
+  ctx.save();
+  ctx.translate(st.x, st.y);
+  var glow = ctx.createRadialGradient(0, 0, 2, 0, 0, 34);
+  var gc = st.golden ? "255,217,77" : "127,231,255";
+  glow.addColorStop(0, "rgba(" + gc + ",0.55)"); glow.addColorStop(1, "rgba(" + gc + ",0)");
+  ctx.fillStyle = glow;
+  ctx.beginPath(); ctx.arc(0, 0, 34, 0, Math.PI * 2); ctx.fill();
+  ctx.rotate(Math.sin(st.ph) * 0.3);
+  ctx.fillStyle = st.golden ? "#ffd94d" : "#7fe7ff";
+  ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 2;
+  ctx.beginPath();
+  var R = 15, r = 6;
+  for (var i = 0; i < 8; i++) {
+    var ang = (i * Math.PI) / 4 - Math.PI / 2;
+    var rad = i % 2 === 0 ? R : r;
+    var px = Math.cos(ang) * rad, py = Math.sin(ang) * rad;
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  }
+  ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.restore();
+}
+function drawWalker() {
+  var wx = walkerX();
+  var blink = invuln > 0 && Math.floor(elapsed * 10) % 2 === 0;
+  ctx.save();
+  ctx.translate(wx, L.ROPE_Y);
+  if (blink) ctx.globalAlpha = 0.35;
+  // whole body leans with the sway, pivoting on the rope.
+  ctx.rotate(sway * Math.PI / 180);
+  var step = Math.sin(walkPhase * 7) * 7;
+  // legs: alternating stride on the rope.
+  ctx.strokeStyle = "#b18cff"; ctx.lineWidth = 6; ctx.lineCap = "round";
+  ctx.beginPath(); ctx.moveTo(0, -52); ctx.lineTo(-8 + step, 0); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(0, -52); ctx.lineTo(8 - step, 0); ctx.stroke();
+  // torso.
+  var tg = ctx.createLinearGradient(-10, -108, 10, -50);
+  tg.addColorStop(0, "#ff8cd1"); tg.addColorStop(0.5, "#b18cff"); tg.addColorStop(1, "#6c4fd8");
+  ctx.fillStyle = tg;
+  ctx.beginPath(); ctx.moveTo(-11, -52); ctx.lineTo(-9, -104); ctx.lineTo(9, -104); ctx.lineTo(11, -52); ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 2; ctx.stroke();
+  // arms out to the balance pole.
+  ctx.strokeStyle = "#ffd9b0"; ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.moveTo(-9, -96); ctx.lineTo(-26, -100); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(9, -96); ctx.lineTo(26, -100); ctx.stroke();
+  // balance pole: tilts extra with the sway, opposite the lean.
+  ctx.save();
+  ctx.translate(0, -100);
+  ctx.rotate(-sway * 0.6 * Math.PI / 180);
+  var pg = ctx.createLinearGradient(-80, 0, 80, 0);
+  pg.addColorStop(0, "#7fe7ff"); pg.addColorStop(0.5, "#ffffff"); pg.addColorStop(1, "#ff8cd1");
+  ctx.strokeStyle = pg; ctx.lineWidth = 5; ctx.lineCap = "round";
+  ctx.beginPath(); ctx.moveTo(-80, 0); ctx.lineTo(80, 0); ctx.stroke();
+  ctx.fillStyle = "#ffd94d";
+  ctx.beginPath(); ctx.arc(-80, 0, 7, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(80, 0, 7, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+  // head + hat.
+  ctx.fillStyle = "#ffd9b0";
+  ctx.beginPath(); ctx.arc(0, -118, 13, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#1a0b33";
+  ctx.fillRect(-14, -138, 28, 8);
+  ctx.fillStyle = "#ff8cd1";
+  ctx.fillRect(-9, -152, 18, 15);
+  ctx.fillStyle = "#ffd94d"; ctx.fillRect(-9, -140, 18, 3);
+  ctx.restore();
+}
+function drawWind() {
+  // gust warning banner + streak particles.
+  ctx.save();
+  if (gustWarnT > 0) {
+    ctx.textAlign = "center"; ctx.font = "bold 24px 'Segoe UI',system-ui,sans-serif";
+    ctx.fillStyle = "#ffd94d";
+    ctx.fillText(gustDir > 0 ? "WIND >>" : "<< WIND", WW / 2, 150);
+  }
+  ctx.strokeStyle = "rgba(127,231,255,0.55)"; ctx.lineWidth = 3; ctx.lineCap = "round";
+  for (var i = 0; i < streaks.length; i++) {
+    var s = streaks[i];
+    ctx.globalAlpha = 1 - s.t / 0.5;
+    ctx.beginPath(); ctx.moveTo(s.x, s.y); ctx.lineTo(s.x - Math.sign(s.vx) * 46, s.y); ctx.stroke();
+  }
+  ctx.restore();
+}
+function drawParts() {
+  ctx.save();
+  for (var i = 0; i < parts.length; i++) {
+    var p = parts[i];
+    ctx.globalAlpha = 1 - p.t / 0.7;
+    ctx.fillStyle = p.col;
+    ctx.beginPath(); ctx.arc(p.x, p.y, 4 - p.t * 3, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+}
+function drawSwayMeter() {
+  // a small balance gauge under the HUD: green centre, red edges.
+  var mw = 220, mh = 10, mx = (WW - mw) / 2, my = L.HUD_H + 14;
+  ctx.save();
+  var mg = ctx.createLinearGradient(mx, 0, mx + mw, 0);
+  mg.addColorStop(0, "#ff5566"); mg.addColorStop(0.5, "#b6ff5e"); mg.addColorStop(1, "#ff5566");
+  ctx.fillStyle = "rgba(5,6,15,0.6)";
+  ctx.fillRect(mx - 4, my - 4, mw + 8, mh + 8);
+  ctx.fillStyle = mg;
+  ctx.fillRect(mx, my, mw, mh);
+  var nx = mx + ((sway + L.SWAY_LIMIT) / (2 * L.SWAY_LIMIT)) * mw;
+  ctx.fillStyle = "#ffffff";
+  ctx.beginPath(); ctx.arc(nx, my + mh / 2, 7, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = "#05060f"; ctx.lineWidth = 2; ctx.stroke();
+  ctx.restore();
+}
+function drawHUD() {
+  ctx.save();
+  ctx.fillStyle = "rgba(5,6,15,0.72)";
+  ctx.fillRect(0, 0, WW, L.HUD_H);
+  ctx.fillStyle = "#ff8cd1";
+  ctx.fillRect(0, L.HUD_H - 2, WW, 2);
+  ctx.textBaseline = "alphabetic";
+  ctx.fillStyle = "#ffffff"; ctx.font = "bold 26px 'Segoe UI',system-ui,sans-serif";
+  ctx.textAlign = "left"; ctx.fillText("SCORE " + S.score, 14, 34);
+  ctx.textAlign = "center";
+  ctx.fillStyle = S.combo > 1 ? "#ffd94d" : "#b6ff5e";
+  ctx.fillText("x" + S.combo, WW / 2, 34);
+  ctx.textAlign = "right";
+  ctx.fillStyle = S.timeLeft <= 10 ? "#ff5566" : "#ffffff";
+  ctx.fillText(Math.ceil(S.timeLeft) + "s", WW - 14, 34);
+  ctx.textAlign = "left"; ctx.font = "22px 'Segoe UI',system-ui,sans-serif";
+  var hearts = "";
+  for (var i = 0; i < L.MAX_HEARTS; i++) hearts += i < S.hearts ? "❤" : "♡";
+  ctx.fillStyle = "#ff5566"; ctx.fillText(hearts, 14, 64);
+  ctx.textAlign = "right"; ctx.fillStyle = "#b6ff5e"; ctx.font = "15px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("BEST " + S.best, WW - 14, 64);
+  ctx.restore();
+}
+function drawTitle() {
+  ctx.save();
+  ctx.fillStyle = "rgba(5,6,15,0.78)";
+  ctx.fillRect(0, 0, WW, L.H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#ff8cd1"; ctx.font = "bold 50px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("NEON", WW / 2, 240);
+  ctx.fillStyle = "#7fe7ff";
+  ctx.fillText("TIGHTROPE", WW / 2, 296);
+  ctx.fillStyle = "#b6ff5e"; ctx.font = "bold 22px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("60 seconds of high-wire balance", WW / 2, 338);
+  ctx.fillStyle = "#ffffff"; ctx.font = "19px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("Tap LEFT / RIGHT to lean — keep", WW / 2, 404);
+  ctx.fillText("the walker upright on the rope!", WW / 2, 434);
+  ctx.fillText("Stars drift in: grab them for 100 x combo", WW / 2, 464);
+  ctx.fillText("Chain 4 stars to raise combo to x5", WW / 2, 494);
+  ctx.fillText("Golden stars pay 5x · gusts will shove you", WW / 2, 524);
+  ctx.fillText("Lean past 38° and you FALL (3 hearts)", WW / 2, 554);
+  ctx.fillStyle = "#ffd94d"; ctx.font = "bold 26px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("TAP TO START", WW / 2, 632);
+  if (S.best > 0) {
+    ctx.fillStyle = "#b6ff5e"; ctx.font = "18px 'Segoe UI',system-ui,sans-serif";
+    ctx.fillText("BEST " + S.best, WW / 2, 680);
+  }
+  ctx.restore();
+}
+function drawOver() {
+  ctx.save();
+  ctx.fillStyle = "rgba(5,6,15,0.82)";
+  ctx.fillRect(0, 0, WW, L.H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#ff8cd1"; ctx.font = "bold 46px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("TIME'S UP", WW / 2, 280);
+  ctx.fillStyle = "#ffffff"; ctx.font = "bold 34px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("SCORE " + S.score, WW / 2, 350);
+  ctx.fillStyle = "#b6ff5e"; ctx.font = "20px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("BEST " + S.best + "  ·  STARS " + S.stars + "  ·  FALLS " + S.falls, WW / 2, 392);
+  ctx.fillStyle = "#ffd94d"; ctx.font = "20px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("GOLDEN STARS " + S.goldenStars + "  ·  LEANS " + S.leans, WW / 2, 424);
+  if (S.flawless) {
+    ctx.fillStyle = "#ffd94d"; ctx.font = "bold 22px 'Segoe UI',system-ui,sans-serif";
+    ctx.fillText("FLAWLESS +500 — never touched the ground!", WW / 2, 464);
+  }
+  ctx.fillStyle = "#ffd94d"; ctx.font = "bold 26px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("TAP TO WALK AGAIN", WW / 2, 540);
+  ctx.restore();
+}
+function drawFloats() {
+  ctx.save();
+  ctx.textAlign = "center"; ctx.font = "bold 22px 'Segoe UI',system-ui,sans-serif";
+  for (var i = 0; i < floats.length; i++) {
+    var f = floats[i];
+    ctx.globalAlpha = 1 - f.t / 1.1;
+    ctx.fillStyle = f.col;
+    ctx.fillText(f.txt, f.x, f.y);
+  }
+  ctx.restore();
+}
+function draw() {
+  ctx.setTransform(dpr * scale, 0, 0, dpr * scale, dpr * ox, dpr * oy);
+  if (shake > 0) ctx.translate(rand(-shake, shake), rand(-shake, shake));
+  // Clip to the world rect: rope and skyline must not bleed into the
+  // dark letterbox margins on wide viewports.
+  ctx.save();
+  ctx.beginPath(); ctx.rect(0, 0, WW, L.H); ctx.clip();
+  drawBackground();
+  drawRope();
+  var i;
+  for (i = 0; i < stars.length; i++) drawStar(stars[i]);
+  drawWalker();
+  drawWind();
+  drawParts();
+  drawFloats();
+  drawHUD();
+  if (S.screen === "playing") drawSwayMeter();
+  if (S.screen === "title") drawTitle();
+  if (S.screen === "over") drawOver();
+  if (flash > 0) {
+    ctx.fillStyle = "rgba(255,60,80," + (flash * 0.4).toFixed(3) + ")";
+    ctx.fillRect(0, 0, WW, L.H);
+  }
+  ctx.restore();
+}
+
+// ---- input ----
+function toWorld(cx, cy) {
+  var r = canvas.getBoundingClientRect();
+  return { x: (cx - r.left - ox) / scale, y: (cy - r.top - oy) / scale };
+}
+function onDown(cx, cy) {
+  var w = toWorld(cx, cy);
+  if (S.screen === "title" || S.screen === "over") { startGame(); return; }
+  // lean toward the side tapped; holding keeps leaning.
+  var dir = w.x < WW / 2 ? -1 : 1;
+  holdDir = dir;
+  lean(dir);
+}
+function onUp() { holdDir = 0; }
+canvas.addEventListener("pointerdown", function (e) { e.preventDefault(); onDown(e.clientX, e.clientY); });
+window.addEventListener("pointerup", onUp);
+window.addEventListener("pointercancel", onUp);
+window.addEventListener("keydown", function (e) {
+  if (e.key === "ArrowLeft" || e.key === "a" || e.key === "A") {
+    if (S.screen === "playing" && !keys["ArrowLeft"]) { holdDir = -1; lean(-1); }
+    keys["ArrowLeft"] = true;
+  }
+  if (e.key === "ArrowRight" || e.key === "d" || e.key === "D") {
+    if (S.screen === "playing" && !keys["ArrowRight"]) { holdDir = 1; lean(1); }
+    keys["ArrowRight"] = true;
+  }
+  if (e.key === " " || e.key === "Enter") {
+    e.preventDefault();
+    if (S.screen !== "playing") startGame();
+  }
+  if (e.key === "m" || e.key === "M") {
+    muted = !muted;
+    try { localStorage.setItem("neon_tightrope_mute", muted ? "1" : "0"); } catch (err) {}
+  }
+});
+window.addEventListener("keyup", function (e) {
+  if (e.key === "ArrowLeft" || e.key === "a" || e.key === "A") { keys["ArrowLeft"] = false; if (holdDir === -1) holdDir = 0; }
+  if (e.key === "ArrowRight" || e.key === "d" || e.key === "D") { keys["ArrowRight"] = false; if (holdDir === 1) holdDir = 0; }
+});
+
+// ---- debug hooks for automated checks ----
+window.__trState = S;
+window.__trDebug = {
+  state: function () {
+    return { screen: S.screen, score: S.score, best: S.best, combo: S.combo,
+      streak: S.streak, stars: S.stars, goldenStars: S.goldenStars,
+      falls: S.falls, leans: S.leans,
+      hearts: S.hearts, timeLeft: S.timeLeft,
+      elapsed: Math.round(elapsed * 10) / 10,
+      sway: Math.round(sway * 10) / 10, swayV: Math.round(swayV * 10) / 10,
+      invuln: Math.round(invuln * 100) / 100,
+      starCount: stars.length, floatCount: floats.length,
+      recentCollect: recentCollect > 0,
+      gustWarn: gustWarnT > 0, gustActive: gustActiveT > 0,
+      worldW: WW, walkerX: Math.round(walkerX()) };
+  },
+  setAuto: function (b) { auto = !!b; if (auto && S.screen === "title") startGame(); },
+  setStreak: function (n) { S.streak = n; S.combo = L.comboForStreak(n); },
+  debugStar: function () {
+    var snap = this.state();
+    stars = [];
+    stars.push({ x: walkerX(), y: 505, golden: false, ph: 0, spin: 0 });
+    return snap;
+  },
+  debugGolden: function () {
+    var snap = this.state();
+    stars = [];
+    stars.push({ x: walkerX(), y: 505, golden: true, ph: 0, spin: 0 });
+    return snap;
+  },
+  debugFall: function () {
+    var snap = this.state();
+    invuln = 0;
+    stars = []; // clear drifted stars so none can be collected mid-check
+    sway = 45; swayV = 0;
+    return snap;
+  }
+};
+
+// ---- main loop ----
+var last = 0;
+function frame(ts) {
+  var dt = Math.min(0.05, (ts - last) / 1000 || 0.016);
+  last = ts;
+  update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+if (window.location.search.indexOf("auto=1") !== -1) {
+  auto = true;
+  startGame();
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
