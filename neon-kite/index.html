@@ -1,0 +1,872 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Neon Kite — Day 77</title>
+<meta name="description" content="Neon Kite — 60 seconds of kite-flying chaos! Drag to steer your glowing kite on its string, catch drifting stars for 100 x combo, chain 4 to raise it to x5, golden stars pay 5x. Dodge the storm clouds and ride out the wind gusts!">
+<script data-goatcounter="https://raymartin.goatcounter.com/count" async src="//gc.zgo.at/count.js"></script>
+<style>
+html,body{overflow:hidden;position:fixed;width:100%;overscroll-behavior:none}
+html,body{height:100%;margin:0;padding:0;background:#05060f;touch-action:none;-webkit-user-select:none;user-select:none;font-family:'Segoe UI',system-ui,sans-serif}
+#c{position:fixed;inset:0;display:block;touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+/* Neon Kite — Day 77. A 60-second kite-flying game.
+   A glowing diamond kite flies on a string from a kid on a hill.
+   DRAG anywhere (or arrow keys / WASD) to steer: the kite lags and
+   swings toward the pointer on spring physics, and periodic wind
+   gusts (telegraphed with a "GUST!" warning) shove it sideways.
+   Catch drifting stars for +100 x combo; 4 chained stars raise the
+   combo x1->x5. Every 6th star is GOLDEN (5x). Storm clouds drift
+   across — touching one ZAPS the kite (-1 heart, combo reset, brief
+   invulnerability). 3 hearts; hearts-out ends the game early. 60s
+   timer; flawless (no zaps) +500. Best score persisted. Space
+   starts / restarts. */
+if (typeof document !== "undefined") {
+  document.addEventListener("touchmove", function (e) { e.preventDefault(); }, { passive: false });
+}
+
+//LOGIC-START
+var KiteLogic = (function () {
+  var W = 480, H = 800;
+  var GAME_TIME = 60, MAX_HEARTS = 3;
+  var HUD_H = 76;
+  var KITE_R = 26;
+  var STAR_R = 14, GOLDEN_R = 19;
+  var STAR_POINTS = 100;
+  var GOLD_EVERY_STAR = 6;
+  var FLAWLESS_BONUS = 500;
+  var SPAWN0 = 1.6, SPAWN60 = 0.9;
+  var CLOUD_SPAWN0 = 5.2, CLOUD_SPAWN60 = 3.2;
+  var STAR_LIFE = 10;
+  var SPRING_K = 7, SPRING_DAMP = 3.4;
+  var MAX_KITE_SPEED = 560;
+  var GUST_WARN = 1.2, GUST_DUR = 2.2;
+  var GUST_GAP_MIN = 7, GUST_GAP_MAX = 11;
+  var GUST0 = 280, GUST60 = 460;
+  var INVULN_TIME = 1.5;
+  var KEY_SPEED = 430;
+
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  // WIDE PLAYFIELD: world width scales with the viewport on wide screens
+  // (min 480 so mobile is unchanged), like Neon Plinko.
+  function computeWorld(vw) {
+    var w = Math.round(vw * 0.92);
+    if (w < 480) w = 480;
+    if (w > 1120) w = 1120;
+    return { w: w, h: 800 };
+  }
+  function makeState() {
+    return { screen: "title", score: 0, best: 0, combo: 1, streak: 0,
+      collected: 0, goldenCollected: 0, zapped: 0,
+      hearts: MAX_HEARTS, timeLeft: GAME_TIME,
+      flawless: false };
+  }
+  // combo: +1 every 4 consecutive stars without a zap, capped at x5.
+  function comboForStreak(streak) {
+    var c = 1 + Math.floor(streak / 4);
+    return c > 5 ? 5 : c;
+  }
+  function scorePoints(base, combo, golden) {
+    return base * combo * (golden ? 5 : 1);
+  }
+  function isGoldenStar(starIndex) { return starIndex > 0 && starIndex % GOLD_EVERY_STAR === 0; }
+  // star spawn interval ramps 1.6s -> 0.9s over the 60s.
+  function spawnIntervalAt(t) { return SPAWN0 - (SPAWN0 - SPAWN60) * (t / GAME_TIME); }
+  // storm-cloud spawn interval ramps 5.2s -> 3.2s over the 60s.
+  function cloudIntervalAt(t) { return CLOUD_SPAWN0 - (CLOUD_SPAWN0 - CLOUD_SPAWN60) * (t / GAME_TIME); }
+  // gust shove (px/s^2 of sideways acceleration) ramps 280 -> 460.
+  function gustStrengthAt(t) { return GUST0 + (GUST60 - GUST0) * (t / GAME_TIME); }
+  function dist(x1, y1, x2, y2) {
+    var dx = x2 - x1, dy = y2 - y1;
+    return Math.sqrt(dx * dx + dy * dy);
+  }
+  // One spring-physics step: the kite accelerates toward the target
+  // (stiffness SPRING_K), damped so it lags and swings past, plus a
+  // sideways wind acceleration. Semi-implicit Euler; speed clamped.
+  // Pure: takes {x,y,vx,vy} + target + windX, returns a new object.
+  function springStep(kite, tx, ty, windX, dt) {
+    var ax = (tx - kite.x) * SPRING_K - kite.vx * SPRING_DAMP + windX;
+    var ay = (ty - kite.y) * SPRING_K - kite.vy * SPRING_DAMP;
+    var vx = kite.vx + ax * dt;
+    var vy = kite.vy + ay * dt;
+    var sp = Math.sqrt(vx * vx + vy * vy);
+    if (sp > MAX_KITE_SPEED) { vx = vx / sp * MAX_KITE_SPEED; vy = vy / sp * MAX_KITE_SPEED; }
+    return { x: kite.x + vx * dt, y: kite.y + vy * dt, vx: vx, vy: vy };
+  }
+  // playable bounds for the kite centre in a world of width WW.
+  function clampKite(kite, WW) {
+    return { x: clamp(kite.x, 34, WW - 34), y: clamp(kite.y, HUD_H + 34, H - 150) };
+  }
+  function starRadius(star) { return star.golden ? GOLDEN_R : STAR_R; }
+  // a star is caught when it overlaps the kite diamond.
+  function collects(kite, star) {
+    return dist(kite.x, kite.y, star.x, star.y) <= KITE_R + starRadius(star);
+  }
+  // a cloud zaps when its core reaches the kite (a little forgiving:
+  // the puffy rim can brush past without a zap).
+  function zaps(kite, cloud) {
+    return dist(kite.x, kite.y, cloud.x, cloud.y) < cloud.r + 10;
+  }
+  function starExpired(star) { return star.age >= STAR_LIFE; }
+  function starOffscreen(star, WW) {
+    return star.x < -40 || star.x > WW + 40 || star.y < HUD_H - 30 || star.y > H - 110;
+  }
+  function cloudOffscreen(cloud, WW) {
+    return cloud.x < -90 || cloud.x > WW + 90;
+  }
+  return { W: W, H: H, GAME_TIME: GAME_TIME, MAX_HEARTS: MAX_HEARTS,
+    HUD_H: HUD_H, KITE_R: KITE_R, STAR_R: STAR_R, GOLDEN_R: GOLDEN_R,
+    STAR_POINTS: STAR_POINTS, GOLD_EVERY_STAR: GOLD_EVERY_STAR,
+    FLAWLESS_BONUS: FLAWLESS_BONUS, SPAWN0: SPAWN0, SPAWN60: SPAWN60,
+    CLOUD_SPAWN0: CLOUD_SPAWN0, CLOUD_SPAWN60: CLOUD_SPAWN60,
+    STAR_LIFE: STAR_LIFE, SPRING_K: SPRING_K, SPRING_DAMP: SPRING_DAMP,
+    MAX_KITE_SPEED: MAX_KITE_SPEED, GUST_WARN: GUST_WARN, GUST_DUR: GUST_DUR,
+    GUST_GAP_MIN: GUST_GAP_MIN, GUST_GAP_MAX: GUST_GAP_MAX,
+    GUST0: GUST0, GUST60: GUST60, INVULN_TIME: INVULN_TIME,
+    KEY_SPEED: KEY_SPEED,
+    clamp: clamp, computeWorld: computeWorld, makeState: makeState,
+    comboForStreak: comboForStreak, scorePoints: scorePoints,
+    isGoldenStar: isGoldenStar, spawnIntervalAt: spawnIntervalAt,
+    cloudIntervalAt: cloudIntervalAt, gustStrengthAt: gustStrengthAt,
+    dist: dist, springStep: springStep, clampKite: clampKite,
+    starRadius: starRadius, collects: collects, zaps: zaps,
+    starExpired: starExpired, starOffscreen: starOffscreen,
+    cloudOffscreen: cloudOffscreen };
+})();
+//LOGIC-END
+
+var L = KiteLogic;
+var canvas = document.getElementById("c");
+var ctx = canvas.getContext("2d");
+var vw = 0, vh = 0, dpr = 1, scale = 1, ox = 0, oy = 0;
+var WW = 480, WD = L.computeWorld(480);
+var S = L.makeState();
+try { S.best = parseInt(localStorage.getItem("neon_kite_best") || "0", 10) || 0; } catch (e) {}
+var stars = [], clouds = [], floats = [], parts = [], streaks = [];
+var motes = [];
+for (var mi = 0; mi < 80; mi++) motes.push({ x: Math.random() * 1120, y: Math.random() * 700, r: Math.random() * 1.8 + 0.6, ph: Math.random() * 6.28 });
+var elapsed = 0, spawnT = 0.4, cloudT = 6, starIndex = 0;
+var kite = { x: 240, y: 300, vx: 0, vy: 0 };
+var target = { x: 240, y: 300 };
+var keys = {}, pointerDown = false;
+var shake = 0, flash = 0, auto = false, pulse = 0;
+var recentCollect = 0, invuln = 0;
+// gust state machine: idle (counting down) -> warn -> gust -> idle...
+var gustPhase = "idle", gustT = 9, gustDir = 1, windX = 0;
+
+function kidX() { return WW / 2; }
+function handY() { return 714; }
+
+function resize() {
+  vw = window.innerWidth; vh = window.innerHeight;
+  dpr = Math.min(2, window.devicePixelRatio || 1);
+  canvas.width = vw * dpr; canvas.height = vh * dpr;
+  canvas.style.width = vw + "px"; canvas.style.height = vh + "px";
+  WD = L.computeWorld(vw);
+  WW = WD.w;
+  scale = Math.min(vw / WW, vh / L.H);
+  ox = (vw - WW * scale) / 2; oy = (vh - L.H * scale) / 2;
+}
+window.addEventListener("resize", resize);
+window.addEventListener("orientationchange", resize);
+resize();
+
+var AC = null, muted = false;
+try { muted = localStorage.getItem("neon_kite_mute") === "1"; } catch (e) {}
+function ac() {
+  if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
+  if (AC && AC.state === "suspended") AC.resume();
+  return AC;
+}
+function tone(freq, dur, type, vol, slideTo) {
+  if (muted) return;
+  var a = ac(); if (!a) return;
+  var o = a.createOscillator(), g = a.createGain();
+  o.type = type || "sine"; o.frequency.setValueAtTime(freq, a.currentTime);
+  if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, a.currentTime + dur);
+  g.gain.setValueAtTime(vol || 0.12, a.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, a.currentTime + dur);
+  o.connect(g); g.connect(a.destination);
+  o.start(); o.stop(a.currentTime + dur);
+}
+function sfx(name) {
+  if (name === "star") { tone(880, 0.09, "triangle", 0.13, 1320); }
+  else if (name === "golden") { tone(660, 0.1, "triangle", 0.14); setTimeout(function () { tone(880, 0.1, "triangle", 0.14); }, 70); setTimeout(function () { tone(1320, 0.16, "triangle", 0.14); }, 140); }
+  else if (name === "zap") { tone(1400, 0.28, "square", 0.15, 90); }
+  else if (name === "gust") { tone(240, 0.5, "sine", 0.07, 520); }
+  else if (name === "click") { tone(520, 0.07, "sine", 0.1); }
+  else if (name === "over") { tone(523, 0.15, "triangle", 0.12); setTimeout(function () { tone(659, 0.15, "triangle", 0.12); }, 150); setTimeout(function () { tone(784, 0.25, "triangle", 0.12); }, 300); }
+}
+function buzz(p) { try { if (navigator.vibrate) navigator.vibrate(p); } catch (e) {} }
+
+function rand(a, b) { return a + Math.random() * (b - a); }
+function addFloat(x, y, txt, col) { floats.push({ x: x, y: y, txt: txt, col: col, t: 0 }); }
+function burst(x, y, col, n) {
+  for (var i = 0; i < n; i++) {
+    var a = Math.random() * Math.PI * 2, sp = rand(40, 190);
+    parts.push({ x: x, y: y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, t: 0, col: col });
+  }
+}
+function spawnStar() {
+  starIndex++;
+  stars.push({ x: rand(50, WW - 50), y: rand(130, 560),
+    vx: rand(-36, 36), vy: rand(-14, 20),
+    golden: L.isGoldenStar(starIndex),
+    age: 0, ph: Math.random() * 6.28 });
+}
+function spawnCloud() {
+  var fromLeft = Math.random() < 0.5;
+  var sp = rand(55, 95) * (1 + elapsed / 120);
+  clouds.push({ x: fromLeft ? -70 : WW + 70, y: rand(140, 520),
+    vx: fromLeft ? sp : -sp, r: rand(34, 44),
+    ph: Math.random() * 6.28, seed: Math.random() * 6.28 });
+}
+function collectStar(i) {
+  var st = stars[i];
+  var golden = st.golden;
+  var pts = L.scorePoints(L.STAR_POINTS, S.combo, golden);
+  S.score += pts; S.collected++; S.streak++; S.combo = L.comboForStreak(S.streak);
+  if (golden) S.goldenCollected++;
+  if (golden) { sfx("golden"); buzz(40); } else { sfx("star"); buzz(12); }
+  addFloat(st.x, st.y - 26, "+" + pts, golden ? "#ffd94d" : "#ffffff");
+  burst(st.x, st.y, golden ? "#ffd94d" : "#7fe7ff", golden ? 16 : 9);
+  recentCollect = 0.8;
+  stars.splice(i, 1);
+}
+function zapKite(i) {
+  var cl = clouds[i];
+  S.zapped++; S.hearts--; S.streak = 0; S.combo = 1;
+  invuln = L.INVULN_TIME;
+  shake = 10; flash = 0.45;
+  sfx("zap"); buzz([60, 40, 80]);
+  addFloat(kite.x, kite.y - 34, "ZAP!", "#ff5566");
+  burst(kite.x, kite.y, "#ffe94d", 18);
+  clouds.splice(i, 1);
+  if (S.hearts <= 0) endGame();
+}
+function endGame() {
+  S.screen = "over";
+  if (S.zapped === 0) { S.score += L.FLAWLESS_BONUS; S.flawless = true; }
+  if (S.score > S.best) {
+    S.best = S.score;
+    try { localStorage.setItem("neon_kite_best", String(S.best)); } catch (e) {}
+  }
+  sfx("over"); buzz(120);
+}
+function startGame() {
+  S = L.makeState();
+  try { S.best = parseInt(localStorage.getItem("neon_kite_best") || "0", 10) || 0; } catch (e) {}
+  stars = []; clouds = []; floats = []; parts = []; streaks = [];
+  elapsed = 0; spawnT = 0.4; cloudT = 6; starIndex = 0;
+  kite = { x: WW / 2, y: 300, vx: 0, vy: 0 };
+  target = { x: WW / 2, y: 300 };
+  recentCollect = 0; invuln = 0;
+  gustPhase = "idle"; gustT = rand(L.GUST_GAP_MIN, L.GUST_GAP_MAX); gustDir = 1; windX = 0;
+  // a few stars already up so the first catch comes within seconds.
+  spawnStar(); spawnStar(); spawnStar();
+  S.screen = "playing";
+  sfx("click"); buzz(20);
+}
+function aimKite(wx, wy) {
+  var c = L.clampKite({ x: wx, y: wy }, WW);
+  target.x = c.x; target.y = c.y;
+}
+function autopilot(dt) {
+  // steer for the nearest star, veering away from storm clouds.
+  var tx = WW / 2, ty = 300, best = 1e9;
+  for (var i = 0; i < stars.length; i++) {
+    var d = L.dist(kite.x, kite.y, stars[i].x, stars[i].y);
+    if (d < best) { best = d; tx = stars[i].x + stars[i].vx * 0.35; ty = stars[i].y + stars[i].vy * 0.35; }
+  }
+  for (var j = 0; j < clouds.length; j++) {
+    var cl = clouds[j];
+    // avoid where the cloud is heading, not just where it is.
+    var px = cl.x + cl.vx * 0.7, py = cl.y;
+    var cd = L.dist(kite.x, kite.y, px, py);
+    if (cd < 240 && cd > 0.001) {
+      var wgt = (240 - cd) / 240 * 360;
+      tx += (kite.x - px) / cd * wgt;
+      ty += (kite.y - py) / cd * wgt;
+    }
+  }
+  // lean into a gust so the shove doesn't carry the kite off course.
+  tx -= windX * 0.12;
+  aimKite(tx, ty);
+}
+function update(dt) {
+  for (var j = floats.length - 1; j >= 0; j--) {
+    floats[j].t += dt; floats[j].y -= 34 * dt;
+    if (floats[j].t > 1.1) floats.splice(j, 1);
+  }
+  for (var k = parts.length - 1; k >= 0; k--) {
+    var p = parts[k]; p.t += dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vx *= 0.98; p.vy *= 0.98;
+    if (p.t > 0.7) parts.splice(k, 1);
+  }
+  for (var si2 = streaks.length - 1; si2 >= 0; si2--) {
+    var ws = streaks[si2];
+    ws.x += ws.vx * dt; ws.t += dt;
+    if (ws.t > 0.9 || ws.x < -80 || ws.x > WW + 80) streaks.splice(si2, 1);
+  }
+  if (shake > 0) shake = Math.max(0, shake - dt * 26);
+  if (flash > 0) flash = Math.max(0, flash - dt * 1.6);
+  if (recentCollect > 0) recentCollect -= dt;
+  if (invuln > 0) invuln -= dt;
+  pulse += dt;
+  if (S.screen !== "playing") {
+    // title / game-over idle: kite bobs gently on its string.
+    kite.x = WW / 2 + Math.sin(pulse * 0.9) * 60;
+    kite.y = 300 + Math.sin(pulse * 1.4) * 26;
+    kite.vx = Math.cos(pulse * 0.9) * 54;
+    return;
+  }
+  elapsed += dt;
+  S.timeLeft = Math.max(0, L.GAME_TIME - elapsed);
+  if (S.timeLeft <= 0) { endGame(); return; }
+
+  // --- gust state machine: idle -> warn ("GUST!") -> gust -> idle ---
+  gustT -= dt;
+  if (gustPhase === "idle" && gustT <= 0) {
+    gustPhase = "warn"; gustT = L.GUST_WARN;
+    gustDir = Math.random() < 0.5 ? -1 : 1;
+    sfx("gust");
+  } else if (gustPhase === "warn" && gustT <= 0) {
+    gustPhase = "gust"; gustT = L.GUST_DUR;
+  } else if (gustPhase === "gust" && gustT <= 0) {
+    gustPhase = "idle"; gustT = rand(L.GUST_GAP_MIN, L.GUST_GAP_MAX);
+  }
+  windX = gustPhase === "gust" ? gustDir * L.gustStrengthAt(elapsed) : 0;
+  if (gustPhase === "gust" && Math.random() < dt * 26) {
+    streaks.push({ x: gustDir > 0 ? -60 : WW + 60, y: rand(100, 620),
+      vx: gustDir * rand(420, 640), t: 0, len: rand(34, 74) });
+  }
+
+  // --- steering: keys move the target, autopilot aims, drag sets it ---
+  if (keys["ArrowLeft"]) target.x -= L.KEY_SPEED * dt;
+  if (keys["ArrowRight"]) target.x += L.KEY_SPEED * dt;
+  if (keys["ArrowUp"]) target.y -= L.KEY_SPEED * dt;
+  if (keys["ArrowDown"]) target.y += L.KEY_SPEED * dt;
+  if (auto) autopilot(dt);
+  var tc = L.clampKite(target, WW);
+  target.x = tc.x; target.y = tc.y;
+
+  // --- kite spring physics (sub-stepped for stability) ---
+  var steps = 2, sdt = dt / steps;
+  for (var stp = 0; stp < steps; stp++) kite = L.springStep(kite, target.x, target.y, windX, sdt);
+  var kc = L.clampKite(kite, WW);
+  if (kc.x !== kite.x) { kite.x = kc.x; kite.vx = 0; }
+  if (kc.y !== kite.y) { kite.y = kc.y; kite.vy = 0; }
+
+  // --- spawns ramp up over the minute ---
+  spawnT -= dt;
+  if (spawnT <= 0) { spawnT = L.spawnIntervalAt(elapsed); spawnStar(); }
+  cloudT -= dt;
+  if (cloudT <= 0) { cloudT = L.cloudIntervalAt(elapsed); if (clouds.length < 4) spawnCloud(); }
+
+  // --- stars drift, expire, get caught ---
+  for (var i = stars.length - 1; i >= 0; i--) {
+    var st = stars[i];
+    st.age += dt;
+    st.x += (st.vx + windX * 0.06) * dt;
+    st.y += st.vy * dt + Math.sin(pulse * 2 + st.ph) * 9 * dt;
+    if (L.collects(kite, st)) { collectStar(i); continue; }
+    if (L.starExpired(st) || L.starOffscreen(st, WW)) stars.splice(i, 1);
+  }
+  // --- storm clouds drift across and zap ---
+  for (var ci = clouds.length - 1; ci >= 0; ci--) {
+    var cl2 = clouds[ci];
+    cl2.x += cl2.vx * dt;
+    cl2.y += Math.sin(pulse * 1.3 + cl2.ph) * 10 * dt;
+    if (invuln <= 0 && L.zaps(kite, cl2)) {
+      zapKite(ci);
+      if (S.screen !== "playing") return;
+      continue;
+    }
+    if (L.cloudOffscreen(cl2, WW)) clouds.splice(ci, 1);
+  }
+}
+
+function drawBackground() {
+  var g = ctx.createLinearGradient(0, 0, 0, L.H);
+  g.addColorStop(0, "#0a0630"); g.addColorStop(0.55, "#160b45"); g.addColorStop(1, "#2a0f4a");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, WW, L.H);
+  // moon.
+  ctx.save();
+  var mg = ctx.createRadialGradient(WW * 0.85, 140, 4, WW * 0.85, 140, 72);
+  mg.addColorStop(0, "rgba(255,244,200,0.9)"); mg.addColorStop(0.35, "rgba(255,244,200,0.25)"); mg.addColorStop(1, "rgba(255,244,200,0)");
+  ctx.fillStyle = mg;
+  ctx.beginPath(); ctx.arc(WW * 0.85, 140, 72, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#fff4c8";
+  ctx.beginPath(); ctx.arc(WW * 0.85, 140, 25, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#e8d9a8";
+  ctx.beginPath(); ctx.arc(WW * 0.85 - 8, 132, 5, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(WW * 0.85 + 7, 150, 4, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+  // twinkling background stars.
+  ctx.save();
+  for (var i2 = 0; i2 < motes.length; i2++) {
+    var st2 = motes[i2];
+    if (st2.x > WW) continue;
+    ctx.globalAlpha = 0.3 + 0.55 * Math.abs(Math.sin(pulse * 1.6 + st2.ph));
+    ctx.fillStyle = "#cfe9ff";
+    ctx.beginPath(); ctx.arc(st2.x, st2.y, st2.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+}
+function drawHill() {
+  // rolling hill silhouette with a neon rim.
+  ctx.save();
+  var hg = ctx.createLinearGradient(0, 640, 0, L.H);
+  hg.addColorStop(0, "#123524"); hg.addColorStop(1, "#04150c");
+  ctx.fillStyle = hg;
+  ctx.beginPath();
+  ctx.moveTo(0, L.H);
+  ctx.lineTo(0, 742);
+  ctx.quadraticCurveTo(WW * 0.25, 690, WW * 0.5, 724);
+  ctx.quadraticCurveTo(WW * 0.75, 758, WW, 716);
+  ctx.lineTo(WW, L.H);
+  ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = "#b6ff5e"; ctx.lineWidth = 2.5; ctx.globalAlpha = 0.75;
+  ctx.beginPath();
+  ctx.moveTo(0, 742);
+  ctx.quadraticCurveTo(WW * 0.25, 690, WW * 0.5, 724);
+  ctx.quadraticCurveTo(WW * 0.75, 758, WW, 716);
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+  // a few pine silhouettes.
+  ctx.fillStyle = "#03120a";
+  var pines = [0.08, 0.2, 0.82, 0.93];
+  for (var i = 0; i < pines.length; i++) {
+    var px = WW * pines[i], py = 736 - Math.abs(pines[i] - 0.5) * 26;
+    ctx.beginPath();
+    ctx.moveTo(px, py - 64); ctx.lineTo(px - 15, py - 22); ctx.lineTo(px - 7, py - 22);
+    ctx.lineTo(px - 18, py + 6); ctx.lineTo(px + 18, py + 6); ctx.lineTo(px + 7, py - 22);
+    ctx.lineTo(px + 15, py - 22); ctx.closePath(); ctx.fill();
+  }
+  ctx.restore();
+}
+function drawKid() {
+  // kid silhouette holding the string spool, arm raised to the kite.
+  ctx.save();
+  ctx.translate(kidX(), 724);
+  var lean = L.clamp((kite.x - kidX()) * 0.0006, -0.09, 0.09);
+  ctx.rotate(lean);
+  ctx.fillStyle = "#05060f";
+  ctx.strokeStyle = "#05060f";
+  // legs.
+  ctx.lineWidth = 9; ctx.lineCap = "round";
+  ctx.beginPath(); ctx.moveTo(0, 22); ctx.lineTo(-11, 52); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(0, 22); ctx.lineTo(13, 52); ctx.stroke();
+  // body.
+  ctx.lineWidth = 13;
+  ctx.beginPath(); ctx.moveTo(0, 24); ctx.lineTo(0, -16); ctx.stroke();
+  // arm up toward the kite (hand at local (25,-39) before lean).
+  ctx.lineWidth = 8;
+  ctx.beginPath(); ctx.moveTo(0, -10); ctx.lineTo(25, -39); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(0, -10); ctx.lineTo(-17, 6); ctx.stroke();
+  // head + cap.
+  ctx.beginPath(); ctx.arc(0, -30, 12, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#ff8cd1";
+  ctx.beginPath(); ctx.arc(0, -34, 12, Math.PI, Math.PI * 2); ctx.fill();
+  ctx.fillRect(2, -36, 15, 4);
+  // spool in the raised hand.
+  ctx.fillStyle = "#ffd94d";
+  ctx.fillRect(20, -45, 10, 12);
+  ctx.fillStyle = "#ff9d00";
+  ctx.fillRect(18, -47, 14, 3); ctx.fillRect(18, -35, 14, 3);
+  ctx.restore();
+}
+function drawString() {
+  // one continuous curved string from the kid's spool to the kite,
+  // bowing with the wind. Never segmented.
+  var hx = kidX() + 25, hy = 724 - 41;
+  var mx = (hx + kite.x) / 2 + windX * 0.05 + Math.sin(pulse * 2.2) * 6;
+  var my = (hy + kite.y) / 2 + 46;
+  ctx.save();
+  ctx.strokeStyle = "rgba(255,255,255,0.75)"; ctx.lineWidth = 1.8;
+  ctx.beginPath();
+  ctx.moveTo(hx, hy);
+  ctx.quadraticCurveTo(mx, my, kite.x, kite.y + 30);
+  ctx.stroke();
+  ctx.restore();
+}
+function drawKite() {
+  ctx.save();
+  ctx.translate(kite.x, kite.y);
+  var tilt = L.clamp(kite.vx * 0.0009, -0.5, 0.5) + Math.sin(pulse * 3.1) * 0.05;
+  ctx.rotate(tilt);
+  if (invuln > 0 && Math.floor(pulse * 10) % 2 === 0) ctx.globalAlpha = 0.35;
+  // glow (gradient created AFTER translate/rotate — fill-time CTM).
+  var gg = ctx.createRadialGradient(0, 0, 4, 0, 0, 58);
+  gg.addColorStop(0, "rgba(255,140,209,0.5)"); gg.addColorStop(1, "rgba(255,140,209,0)");
+  ctx.fillStyle = gg;
+  ctx.beginPath(); ctx.arc(0, 0, 58, 0, Math.PI * 2); ctx.fill();
+  // tail: one continuous wiggling curve with bows along it.
+  ctx.strokeStyle = "rgba(255,255,255,0.8)"; ctx.lineWidth = 1.8;
+  ctx.beginPath();
+  ctx.moveTo(0, 34);
+  var bowPts = [];
+  for (var seg = 1; seg <= 4; seg++) {
+    var ty2 = 34 + seg * 22;
+    var tx2 = Math.sin(pulse * 4 - seg * 1.1) * (7 + seg * 3) - kite.vx * 0.03 * seg;
+    ctx.lineTo(tx2, ty2);
+    bowPts.push({ x: tx2, y: ty2 });
+  }
+  ctx.stroke();
+  var bowCols = ["#ffd94d", "#7fe7ff", "#b6ff5e", "#ff8cd1"];
+  for (var b = 0; b < bowPts.length; b++) {
+    ctx.fillStyle = bowCols[b];
+    ctx.beginPath();
+    ctx.moveTo(bowPts[b].x, bowPts[b].y);
+    ctx.lineTo(bowPts[b].x - 9, bowPts[b].y - 5);
+    ctx.lineTo(bowPts[b].x - 9, bowPts[b].y + 5);
+    ctx.closePath(); ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(bowPts[b].x, bowPts[b].y);
+    ctx.lineTo(bowPts[b].x + 9, bowPts[b].y - 5);
+    ctx.lineTo(bowPts[b].x + 9, bowPts[b].y + 5);
+    ctx.closePath(); ctx.fill();
+  }
+  // diamond panels.
+  var panels = [
+    { pts: [[0, -38], [26, 0], [0, 0]], col: "#ff8cd1" },
+    { pts: [[26, 0], [0, 38], [0, 0]], col: "#7fe7ff" },
+    { pts: [[0, 38], [-26, 0], [0, 0]], col: "#ffd94d" },
+    { pts: [[-26, 0], [0, -38], [0, 0]], col: "#b18cff" }
+  ];
+  for (var pi = 0; pi < panels.length; pi++) {
+    ctx.fillStyle = panels[pi].col;
+    ctx.beginPath();
+    ctx.moveTo(panels[pi].pts[0][0], panels[pi].pts[0][1]);
+    ctx.lineTo(panels[pi].pts[1][0], panels[pi].pts[1][1]);
+    ctx.lineTo(panels[pi].pts[2][0], panels[pi].pts[2][1]);
+    ctx.closePath(); ctx.fill();
+  }
+  // spars + outline + hub.
+  ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 2.5;
+  ctx.beginPath();
+  ctx.moveTo(0, -38); ctx.lineTo(26, 0); ctx.lineTo(0, 38); ctx.lineTo(-26, 0);
+  ctx.closePath(); ctx.stroke();
+  ctx.lineWidth = 1.6;
+  ctx.beginPath(); ctx.moveTo(0, -38); ctx.lineTo(0, 38); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(-26, 0); ctx.lineTo(26, 0); ctx.stroke();
+  ctx.fillStyle = "#ffffff";
+  ctx.beginPath(); ctx.arc(0, 0, 4.5, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+function starPath(r) {
+  ctx.beginPath();
+  for (var i = 0; i < 10; i++) {
+    var a = -Math.PI / 2 + i * Math.PI / 5;
+    var rr = i % 2 === 0 ? r : r * 0.45;
+    var px = Math.cos(a) * rr, py = Math.sin(a) * rr;
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+}
+function drawStar(st) {
+  ctx.save();
+  ctx.translate(st.x, st.y);
+  var fade = st.age > L.STAR_LIFE - 2 ? (L.STAR_LIFE - st.age) / 2 : 1;
+  ctx.globalAlpha = Math.max(0.15, fade);
+  var r = L.starRadius(st) * (st.golden ? 1 + Math.sin(pulse * 5 + st.ph) * 0.14 : 1);
+  // glow after translate.
+  var gg = ctx.createRadialGradient(0, 0, 2, 0, 0, r * 2.4);
+  gg.addColorStop(0, st.golden ? "rgba(255,217,77,0.65)" : "rgba(127,231,255,0.5)");
+  gg.addColorStop(1, "rgba(127,231,255,0)");
+  ctx.fillStyle = gg;
+  ctx.beginPath(); ctx.arc(0, 0, r * 2.4, 0, Math.PI * 2); ctx.fill();
+  ctx.rotate(Math.sin(pulse * 1.8 + st.ph) * 0.35);
+  var sg = ctx.createLinearGradient(0, -r, 0, r);
+  sg.addColorStop(0, st.golden ? "#ffe94d" : "#b6ff5e");
+  sg.addColorStop(1, st.golden ? "#ff9d00" : "#7fe7ff");
+  ctx.fillStyle = sg;
+  starPath(r); ctx.fill();
+  ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 1.8; ctx.stroke();
+  if (st.golden) {
+    ctx.strokeStyle = "#ffd94d"; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(0, 0, r + 8 + Math.sin(pulse * 5 + st.ph) * 2.5, 0, Math.PI * 2); ctx.stroke();
+  }
+  ctx.restore();
+}
+function drawCloud(cl) {
+  ctx.save();
+  ctx.translate(cl.x, cl.y);
+  // dark storm puffs (gradient after translate).
+  var cg = ctx.createRadialGradient(0, -cl.r * 0.3, 4, 0, 0, cl.r + 16);
+  cg.addColorStop(0, "#3d3a63"); cg.addColorStop(0.7, "#1c1a38"); cg.addColorStop(1, "#100e26");
+  var puffs = [[-0.62, 0.18, 0.55], [-0.25, -0.28, 0.72], [0.28, -0.34, 0.78], [0.66, 0.14, 0.56], [0, 0.24, 0.7]];
+  // purple rim silhouette peeking out along the top of the puffs.
+  ctx.fillStyle = "rgba(177,140,255,0.9)";
+  for (var i = 0; i < puffs.length; i++) {
+    ctx.beginPath();
+    ctx.arc(puffs[i][0] * cl.r, puffs[i][1] * cl.r - 3, puffs[i][2] * cl.r + 1.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.fillStyle = cg;
+  for (var i2 = 0; i2 < puffs.length; i2++) {
+    ctx.beginPath();
+    ctx.arc(puffs[i2][0] * cl.r, puffs[i2][1] * cl.r, puffs[i2][2] * cl.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  // lightning bolt, flickering.
+  var flick = 0.65 + 0.35 * Math.sin(pulse * 9 + cl.seed * 7);
+  ctx.globalAlpha = flick;
+  ctx.fillStyle = "#ffe94d";
+  ctx.beginPath();
+  ctx.moveTo(4, 6); ctx.lineTo(-8, 30); ctx.lineTo(0, 30);
+  ctx.lineTo(-6, 50); ctx.lineTo(12, 22); ctx.lineTo(3, 22);
+  ctx.lineTo(12, 6); ctx.closePath(); ctx.fill();
+  ctx.restore();
+}
+function drawStreaks() {
+  ctx.save();
+  ctx.strokeStyle = "rgba(207,233,255,0.55)"; ctx.lineWidth = 2.5; ctx.lineCap = "round";
+  for (var i = 0; i < streaks.length; i++) {
+    var ws = streaks[i];
+    ctx.globalAlpha = Math.max(0, 0.55 * (1 - ws.t / 0.9));
+    ctx.beginPath();
+    ctx.moveTo(ws.x, ws.y);
+    ctx.lineTo(ws.x - Math.sign(ws.vx) * ws.len, ws.y);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+function drawGustBanner() {
+  if (S.screen !== "playing") return;
+  if (gustPhase !== "warn" && gustPhase !== "gust") return;
+  ctx.save();
+  ctx.textAlign = "center";
+  var arrows = gustDir > 0 ? ">>>" : "<<<";
+  var blink = gustPhase === "warn" ? (Math.floor(pulse * 6) % 2 === 0) : true;
+  if (blink) {
+    ctx.fillStyle = gustPhase === "warn" ? "#ff5566" : "#ffd94d";
+    ctx.font = "bold 34px 'Segoe UI',system-ui,sans-serif";
+    ctx.fillText((gustDir > 0 ? "GUST! " + arrows : arrows + " GUST!"), WW / 2, L.HUD_H + 44);
+  }
+  ctx.restore();
+}
+function drawParts() {
+  ctx.save();
+  for (var i = 0; i < parts.length; i++) {
+    var p = parts[i];
+    ctx.globalAlpha = 1 - p.t / 0.7;
+    ctx.fillStyle = p.col;
+    ctx.beginPath(); ctx.arc(p.x, p.y, 4 - p.t * 3, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+}
+function drawHUD() {
+  ctx.save();
+  ctx.fillStyle = "rgba(5,6,15,0.72)";
+  ctx.fillRect(0, 0, WW, L.HUD_H);
+  ctx.fillStyle = "#ffd94d";
+  ctx.fillRect(0, L.HUD_H - 2, WW, 2);
+  ctx.textBaseline = "alphabetic";
+  ctx.fillStyle = "#ffffff"; ctx.font = "bold 26px 'Segoe UI',system-ui,sans-serif";
+  ctx.textAlign = "left"; ctx.fillText("SCORE " + S.score, 14, 34);
+  ctx.textAlign = "center";
+  ctx.fillStyle = S.combo > 1 ? "#ffd94d" : "#b6ff5e";
+  ctx.fillText("x" + S.combo, WW / 2, 34);
+  ctx.textAlign = "right";
+  ctx.fillStyle = S.timeLeft <= 10 ? "#ff5566" : "#ffffff";
+  ctx.fillText(Math.ceil(S.timeLeft) + "s", WW - 14, 34);
+  ctx.textAlign = "left"; ctx.font = "22px 'Segoe UI',system-ui,sans-serif";
+  var hearts = "";
+  for (var i = 0; i < L.MAX_HEARTS; i++) hearts += i < S.hearts ? "❤" : "♡";
+  ctx.fillStyle = "#ff5566"; ctx.fillText(hearts, 14, 64);
+  ctx.textAlign = "right"; ctx.fillStyle = "#b6ff5e"; ctx.font = "15px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("BEST " + S.best, WW - 14, 64);
+  ctx.restore();
+}
+function drawTitle() {
+  ctx.save();
+  ctx.fillStyle = "rgba(5,6,15,0.52)";
+  ctx.fillRect(0, 0, WW, L.H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#ff8cd1"; ctx.font = "bold 56px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("NEON KITE", WW / 2, 212);
+  ctx.fillStyle = "#b6ff5e"; ctx.font = "bold 22px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("60 seconds of kite-flying chaos", WW / 2, 252);
+  ctx.fillStyle = "#ffffff"; ctx.font = "19px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("Drag to steer your kite on its string", WW / 2, 470);
+  ctx.fillText("Catch stars for 100 x combo", WW / 2, 500);
+  ctx.fillText("Chain 4 stars to raise combo to x5", WW / 2, 530);
+  ctx.fillText("Golden stars pay 5x", WW / 2, 560);
+  ctx.fillText("Storm clouds ZAP you — dodge them!", WW / 2, 590);
+  ctx.fillText("Watch for GUST warnings (3 hearts)", WW / 2, 620);
+  ctx.fillStyle = "#ffd94d"; ctx.font = "bold 26px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("TAP TO START", WW / 2, 660);
+  if (S.best > 0) {
+    ctx.fillStyle = "#b6ff5e"; ctx.font = "18px 'Segoe UI',system-ui,sans-serif";
+    ctx.textAlign = "left"; ctx.fillText("BEST " + S.best, 16, 782);
+  }
+  ctx.restore();
+}
+function drawOver() {
+  ctx.save();
+  ctx.fillStyle = "rgba(5,6,15,0.82)";
+  ctx.fillRect(0, 0, WW, L.H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#ffd94d"; ctx.font = "bold 46px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText(S.hearts <= 0 ? "KITE DOWN!" : "TIME'S UP", WW / 2, 280);
+  ctx.fillStyle = "#ffffff"; ctx.font = "bold 34px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("SCORE " + S.score, WW / 2, 350);
+  ctx.fillStyle = "#b6ff5e"; ctx.font = "20px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("BEST " + S.best + "  ·  STARS " + S.collected + "  ·  ZAPPED " + S.zapped, WW / 2, 392);
+  ctx.fillStyle = "#ffd94d"; ctx.font = "20px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("GOLDEN " + S.goldenCollected, WW / 2, 424);
+  if (S.flawless) {
+    ctx.fillStyle = "#ffd94d"; ctx.font = "bold 22px 'Segoe UI',system-ui,sans-serif";
+    ctx.fillText("FLAWLESS +500 — not a single zap!", WW / 2, 464);
+  }
+  ctx.fillStyle = "#ffd94d"; ctx.font = "bold 26px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("TAP TO FLY AGAIN", WW / 2, 540);
+  ctx.restore();
+}
+function drawFloats() {
+  ctx.save();
+  ctx.textAlign = "center"; ctx.font = "bold 22px 'Segoe UI',system-ui,sans-serif";
+  for (var i = 0; i < floats.length; i++) {
+    var f = floats[i];
+    ctx.globalAlpha = 1 - f.t / 1.1;
+    ctx.fillStyle = f.col;
+    ctx.fillText(f.txt, f.x, f.y);
+  }
+  ctx.restore();
+}
+function draw() {
+  ctx.setTransform(dpr * scale, 0, 0, dpr * scale, dpr * ox, dpr * oy);
+  if (shake > 0) ctx.translate(rand(-shake, shake), rand(-shake, shake));
+  // Clip to the world rect so nothing bleeds into the letterbox margins.
+  ctx.save();
+  ctx.beginPath(); ctx.rect(0, 0, WW, L.H); ctx.clip();
+  drawBackground();
+  var i;
+  for (i = 0; i < stars.length; i++) drawStar(stars[i]);
+  for (i = 0; i < clouds.length; i++) drawCloud(clouds[i]);
+  drawStreaks();
+  drawHill();
+  drawString();
+  drawKid();
+  drawKite();
+  drawParts();
+  drawFloats();
+  drawGustBanner();
+  drawHUD();
+  if (S.screen === "title") drawTitle();
+  if (S.screen === "over") drawOver();
+  if (flash > 0) {
+    ctx.fillStyle = "rgba(255,60,80," + (flash * 0.4).toFixed(3) + ")";
+    ctx.fillRect(0, 0, WW, L.H);
+  }
+  ctx.restore();
+}
+
+// ---- input ----
+function toWorld(cx, cy) {
+  var r = canvas.getBoundingClientRect();
+  return { x: (cx - r.left - ox) / scale, y: (cy - r.top - oy) / scale };
+}
+function onDown(cx, cy) {
+  var w = toWorld(cx, cy);
+  if (S.screen === "title" || S.screen === "over") { startGame(); return; }
+  pointerDown = true;
+  aimKite(w.x, w.y);
+}
+function onMove(cx, cy) {
+  if (!pointerDown || S.screen !== "playing") return;
+  var w = toWorld(cx, cy);
+  aimKite(w.x, w.y);
+}
+function onUp() { pointerDown = false; }
+canvas.addEventListener("pointerdown", function (e) { e.preventDefault(); onDown(e.clientX, e.clientY); });
+window.addEventListener("pointermove", function (e) { onMove(e.clientX, e.clientY); });
+window.addEventListener("pointerup", onUp);
+window.addEventListener("pointercancel", onUp);
+window.addEventListener("keydown", function (e) {
+  if (e.key === "ArrowLeft" || e.key === "a" || e.key === "A") keys["ArrowLeft"] = true;
+  if (e.key === "ArrowRight" || e.key === "d" || e.key === "D") keys["ArrowRight"] = true;
+  if (e.key === "ArrowUp" || e.key === "w" || e.key === "W") keys["ArrowUp"] = true;
+  if (e.key === "ArrowDown" || e.key === "s" || e.key === "S") keys["ArrowDown"] = true;
+  if (e.key === " " || e.key === "Enter") {
+    e.preventDefault();
+    if (S.screen !== "playing") startGame();
+  }
+  if (e.key === "m" || e.key === "M") {
+    muted = !muted;
+    try { localStorage.setItem("neon_kite_mute", muted ? "1" : "0"); } catch (err) {}
+  }
+});
+window.addEventListener("keyup", function (e) {
+  if (e.key === "ArrowLeft" || e.key === "a" || e.key === "A") keys["ArrowLeft"] = false;
+  if (e.key === "ArrowRight" || e.key === "d" || e.key === "D") keys["ArrowRight"] = false;
+  if (e.key === "ArrowUp" || e.key === "w" || e.key === "W") keys["ArrowUp"] = false;
+  if (e.key === "ArrowDown" || e.key === "s" || e.key === "S") keys["ArrowDown"] = false;
+});
+
+// ---- debug hooks for automated checks ----
+window.__kiteState = S;
+window.__kiteDebug = {
+  state: function () {
+    return { screen: S.screen, score: S.score, best: S.best, combo: S.combo,
+      streak: S.streak, collected: S.collected, goldenCollected: S.goldenCollected,
+      zapped: S.zapped,
+      hearts: S.hearts, timeLeft: S.timeLeft,
+      elapsed: Math.round(elapsed * 10) / 10,
+      kiteX: Math.round(kite.x), kiteY: Math.round(kite.y),
+      targetX: Math.round(target.x), targetY: Math.round(target.y),
+      starCount: stars.length, cloudCount: clouds.length,
+      floatCount: floats.length,
+      gustPhase: gustPhase, gustDir: gustDir, windX: Math.round(windX),
+      invuln: invuln > 0,
+      recentCollect: recentCollect > 0,
+      worldW: WW };
+  },
+  setAuto: function (b) { auto = !!b; if (auto && S.screen === "title") startGame(); },
+  setStreak: function (n) { S.streak = n; S.combo = L.comboForStreak(n); },
+  debugStar: function () {
+    var snap = this.state();
+    stars = []; clouds = [];
+    stars.push({ x: kite.x, y: kite.y, vx: 0, vy: 0,
+      golden: false, age: 0, ph: 0 });
+    return snap;
+  },
+  debugGolden: function () {
+    var snap = this.state();
+    stars = []; clouds = [];
+    stars.push({ x: kite.x, y: kite.y, vx: 0, vy: 0,
+      golden: true, age: 0, ph: 0 });
+    return snap;
+  },
+  debugZap: function () {
+    var snap = this.state();
+    stars = []; clouds = [];
+    invuln = 0;
+    clouds.push({ x: kite.x, y: kite.y, vx: 0, r: 40, ph: 0, seed: 0 });
+    return snap;
+  }
+};
+
+// ---- main loop ----
+var last = 0;
+function frame(ts) {
+  var dt = Math.min(0.05, (ts - last) / 1000 || 0.016);
+  last = ts;
+  update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+if (window.location.search.indexOf("auto=1") !== -1) {
+  auto = true;
+  startGame();
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
