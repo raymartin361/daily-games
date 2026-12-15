@@ -1,0 +1,1081 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Neon Shepherd — Day 81</title>
+<meta name="description" content="Neon Shepherd — 60 seconds herding sheep with a glowing sheepdog! Drag to move the dog, push sheep through the gate into the pen for 100 x combo. Golden sheep pay 5x — and scare the wolf off before it snatches one!">
+<script data-goatcounter="https://raymartin.goatcounter.com/count" async src="//gc.zgo.at/count.js"></script>
+<style>
+html,body{overflow:hidden;position:fixed;width:100%;overscroll-behavior:none}
+html,body{height:100%;margin:0;padding:0;background:#05060f;touch-action:none;-webkit-user-select:none;user-select:none;font-family:'Segoe UI',system-ui,sans-serif}
+#c{position:fixed;inset:0;display:block;touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+/* Neon Shepherd — Day 81. A 60-second sheep-herding game.
+   You are the glowing sheepdog in a neon pasture (top-down). DRAG to
+   move the dog (it chases your finger); sheep flee when the dog gets
+   close, so get BEHIND a sheep and push it through the open gate
+   into the fenced pen on the right: 100 x combo. Chain 4 penned to
+   raise the combo x1->x5. Every 6th sheep is GOLDEN, pays 5x. A wolf
+   periodically slips in from the left and hunts the nearest sheep —
+   if it touches one, the sheep is lost: -1 heart, combo reset
+   (3 hearts). Touch the wolf with the dog to bark it off-screen
+   (+50 x combo). New sheep wander in from the left to keep the
+   field stocked. Flawless (no hearts lost) +500. Best score saved.
+   Arrow keys / WASD also move the dog, M mutes. */
+if (typeof document !== "undefined") {
+  document.addEventListener("touchmove", function (e) { e.preventDefault(); }, { passive: false });
+}
+
+//LOGIC-START
+var ShepherdLogic = (function () {
+  var W = 480, H = 800;
+  var GAME_TIME = 60, MAX_HEARTS = 3;
+  var HUD_H = 76;
+  var PEN_POINTS = 100, SCARE_POINTS = 50;
+  var GOLD_EVERY = 6;
+  var FLAWLESS_BONUS = 500;
+  var DOG_SPEED = 330, DOG_R = 18;
+  var SHEEP_R = 16, FLEE_R = 128, FLEE_SPEED = 228, WANDER_SPEED = 30;
+  var WOLF_R = 20, WOLF_SPEED = 196, WOLF_FLEE_SPEED = 340;
+  var WOLF_FIRST = 11, WOLF_EVERY0 = 15, WOLF_EVERY60 = 10.5;
+  var FIELD_TOP = 92, FIELD_BOT = 786, MARGIN = 16;
+
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  // WIDE PLAYFIELD: world width scales with the viewport on wide screens
+  // (min 480 so mobile is unchanged), like Neon Crane.
+  function computeWorld(vw) {
+    var w = Math.round(vw * 0.92);
+    if (w < 480) w = 480;
+    if (w > 1120) w = 1120;
+    return { w: w, h: 800 };
+  }
+  function makeState() {
+    return { screen: "title", score: 0, best: 0, combo: 1, chain: 0,
+      penned: 0, goldenPenned: 0, lost: 0, scared: 0,
+      hearts: MAX_HEARTS, timeLeft: GAME_TIME, flawless: false };
+  }
+  function comboForChain(chain) {
+    var c = 1 + Math.floor(chain / 4);
+    return c > 5 ? 5 : c;
+  }
+  function scorePoints(base, combo, golden) {
+    return base * combo * (golden ? 5 : 1);
+  }
+  function isGoldenSheep(n) { return n > 0 && n % GOLD_EVERY === 0; }
+  // unpenned sheep to keep in the field: 5 early, 6 late.
+  function spawnTargetAt(t) { return t < 25 ? 5 : 6; }
+  function wolfIntervalAt(t) {
+    return WOLF_EVERY0 - (WOLF_EVERY0 - WOLF_EVERY60) * (clamp(t, 0, GAME_TIME) / GAME_TIME);
+  }
+  // Layout for a world width: pen fenced on the right, gate in its
+  // left wall, centred vertically. Everything scales with width.
+  function layout(ww) {
+    var penW = clamp(Math.round(ww * 0.30), 132, 300);
+    var penX = ww - MARGIN - penW;
+    var penY0 = 150, penY1 = 650;
+    var gateH = 136, gateY = (penY0 + penY1) / 2;
+    return { penW: penW, penX: penX, penRight: ww - MARGIN,
+      penY0: penY0, penY1: penY1,
+      gateX: penX, gateY: gateY, gateH: gateH,
+      gateY0: gateY - gateH / 2, gateY1: gateY + gateH / 2 };
+  }
+  // is a point inside the pen (past the gate wall)?
+  function inPen(x, y, ww) {
+    var lay = layout(ww);
+    return x > lay.penX + 6 && x < lay.penRight && y > lay.penY0 && y < lay.penY1;
+  }
+  // does a y fit through the gate gap (with body margin)?
+  function inGateGap(y, ww, r) {
+    var lay = layout(ww);
+    var m = (r || 0) * 0.45;
+    return y > lay.gateY0 + m && y < lay.gateY1 - m;
+  }
+  function dist(x1, y1, x2, y2) {
+    var dx = x2 - x1, dy = y2 - y1;
+    return Math.sqrt(dx * dx + dy * dy);
+  }
+  // velocity for a sheep at (sx,sy) fleeing a threat at (tx,ty):
+  // straight away from the threat, faster the closer it is, zero
+  // beyond the flee radius.
+  function fleeVelocity(sx, sy, tx, ty, radius, speed) {
+    var dx = sx - tx, dy = sy - ty;
+    var d = Math.sqrt(dx * dx + dy * dy);
+    if (d >= radius) return { vx: 0, vy: 0, d: d, fleeing: false };
+    if (d < 0.001) { dx = 1; dy = 0; d = 1; }
+    var sp = speed * (0.55 + 0.45 * (1 - d / radius));
+    return { vx: dx / d * sp, vy: dy / d * sp, d: d, fleeing: true };
+  }
+  // point behind a sheep relative to the gate: where the dog should
+  // stand so the sheep flees toward the gate.
+  function behindPoint(sx, sy, gx, gy, back) {
+    var dx = gx - sx, dy = gy - sy;
+    var d = Math.sqrt(dx * dx + dy * dy) || 1;
+    return { x: sx - dx / d * back, y: sy - dy / d * back };
+  }
+  // nearest unpenned sheep to (x,y), or null. list: [{x,y,penned}]
+  function nearestSheep(list, x, y) {
+    var best = null, bestD = 1e18;
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].penned) continue;
+      var d = dist(x, y, list[i].x, list[i].y);
+      if (d < bestD) { bestD = d; best = list[i]; }
+    }
+    return best;
+  }
+  return { W: W, H: H, GAME_TIME: GAME_TIME, MAX_HEARTS: MAX_HEARTS,
+    HUD_H: HUD_H, PEN_POINTS: PEN_POINTS, SCARE_POINTS: SCARE_POINTS,
+    GOLD_EVERY: GOLD_EVERY, FLAWLESS_BONUS: FLAWLESS_BONUS,
+    DOG_SPEED: DOG_SPEED, DOG_R: DOG_R,
+    SHEEP_R: SHEEP_R, FLEE_R: FLEE_R, FLEE_SPEED: FLEE_SPEED,
+    WANDER_SPEED: WANDER_SPEED,
+    WOLF_R: WOLF_R, WOLF_SPEED: WOLF_SPEED, WOLF_FLEE_SPEED: WOLF_FLEE_SPEED,
+    WOLF_FIRST: WOLF_FIRST, WOLF_EVERY0: WOLF_EVERY0, WOLF_EVERY60: WOLF_EVERY60,
+    FIELD_TOP: FIELD_TOP, FIELD_BOT: FIELD_BOT, MARGIN: MARGIN,
+    clamp: clamp, computeWorld: computeWorld, makeState: makeState,
+    comboForChain: comboForChain, scorePoints: scorePoints,
+    isGoldenSheep: isGoldenSheep, spawnTargetAt: spawnTargetAt,
+    wolfIntervalAt: wolfIntervalAt, layout: layout, inPen: inPen,
+    inGateGap: inGateGap, dist: dist, fleeVelocity: fleeVelocity,
+    behindPoint: behindPoint, nearestSheep: nearestSheep };
+})();
+//LOGIC-END
+
+var L = ShepherdLogic;
+var canvas = document.getElementById("c");
+var ctx = canvas.getContext("2d");
+var vw = 0, vh = 0, dpr = 1, scale = 1, ox = 0, oy = 0;
+var WW = 480, WD = L.computeWorld(480);
+var S = L.makeState();
+try { S.best = parseInt(localStorage.getItem("neon_shepherd_best") || "0", 10) || 0; } catch (e) {}
+var sheep = [], floats = [], parts = [];
+var motes = [], tufts = [];
+for (var mi = 0; mi < 60; mi++) motes.push({ x: Math.random() * 1120, y: Math.random() * 700, r: Math.random() * 1.6 + 0.6, ph: Math.random() * 6.28 });
+for (var ti2 = 0; ti2 < 130; ti2++) tufts.push({ x: Math.random() * 1120, y: 96 + Math.random() * 688, ph: Math.random() * 6.28 });
+var elapsed = 0, spawnT = 0, sheepIndex = 0, nextId = 1;
+var dog = { x: 120, y: 400, tx: 120, ty: 400, face: 0, run: 0, moving: false };
+var keys = {};
+var wolf = null, wolfT = L.WOLF_FIRST;
+var shake = 0, flash = 0, auto = false, pulse = 0;
+var recentPen = 0, barkT = 0;
+
+function lay() { return L.layout(WW); }
+function unpenned() { return sheep.filter(function (s) { return !s.penned; }); }
+
+function resize() {
+  vw = window.innerWidth; vh = window.innerHeight;
+  dpr = Math.min(2, window.devicePixelRatio || 1);
+  canvas.width = vw * dpr; canvas.height = vh * dpr;
+  canvas.style.width = vw + "px"; canvas.style.height = vh + "px";
+  WD = L.computeWorld(vw);
+  WW = WD.w;
+  scale = Math.min(vw / WW, vh / L.H);
+  ox = (vw - WW * scale) / 2; oy = (vh - L.H * scale) / 2;
+  dog.x = L.clamp(dog.x, 30, WW - 30);
+  dog.tx = L.clamp(dog.tx, 30, WW - 30);
+}
+window.addEventListener("resize", resize);
+window.addEventListener("orientationchange", resize);
+resize();
+
+var AC = null, muted = false;
+try { muted = localStorage.getItem("neon_shepherd_mute") === "1"; } catch (e) {}
+function ac() {
+  if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
+  if (AC && AC.state === "suspended") AC.resume();
+  return AC;
+}
+function tone(freq, dur, type, vol, slideTo) {
+  if (muted) return;
+  var a = ac(); if (!a) return;
+  var o = a.createOscillator(), g = a.createGain();
+  o.type = type || "sine"; o.frequency.setValueAtTime(freq, a.currentTime);
+  if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, a.currentTime + dur);
+  g.gain.setValueAtTime(vol || 0.12, a.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, a.currentTime + dur);
+  o.connect(g); g.connect(a.destination);
+  o.start(); o.stop(a.currentTime + dur);
+}
+function sfx(name) {
+  if (name === "pen") { tone(740, 0.09, "triangle", 0.13, 990); setTimeout(function () { tone(880, 0.12, "triangle", 0.11, 740); }, 80); }
+  else if (name === "golden") { tone(660, 0.1, "triangle", 0.14); setTimeout(function () { tone(880, 0.1, "triangle", 0.14); }, 70); setTimeout(function () { tone(1320, 0.16, "triangle", 0.14); }, 140); }
+  else if (name === "bark") { tone(300, 0.09, "square", 0.16, 180); setTimeout(function () { tone(320, 0.09, "square", 0.16, 190); }, 120); }
+  else if (name === "howl") { tone(392, 0.5, "sine", 0.09, 587); }
+  else if (name === "lost") { tone(220, 0.35, "square", 0.14, 55); }
+  else if (name === "click") { tone(520, 0.07, "sine", 0.1); }
+  else if (name === "over") { tone(523, 0.15, "triangle", 0.12); setTimeout(function () { tone(659, 0.15, "triangle", 0.12); }, 150); setTimeout(function () { tone(784, 0.25, "triangle", 0.12); }, 300); }
+}
+function buzz(p) { try { if (navigator.vibrate) navigator.vibrate(p); } catch (e) {} }
+
+function rand(a, b) { return a + Math.random() * (b - a); }
+function addFloat(x, y, txt, col) { floats.push({ x: x, y: y, txt: txt, col: col, t: 0 }); }
+function burst(x, y, col, n) {
+  for (var i = 0; i < n; i++) {
+    var a = Math.random() * Math.PI * 2, sp = rand(40, 200);
+    parts.push({ x: x, y: y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 60, t: 0, col: col });
+  }
+}
+
+function spawnSheep(x, y, golden) {
+  sheepIndex++;
+  if (x === undefined) {
+    x = 34; y = rand(L.FIELD_TOP + 60, L.FIELD_BOT - 60);
+    golden = L.isGoldenSheep(sheepIndex);
+  }
+  var s = { id: nextId++, x: x, y: y, vx: 0, vy: 0, golden: !!golden,
+    penned: false, face: 0, legPh: Math.random() * 6.28,
+    wanderA: rand(0, Math.PI * 2), wanderT: rand(0.5, 2.5), graze: Math.random() < 0.4,
+    ph: Math.random() * 6.28 };
+  sheep.push(s);
+  return s;
+}
+function spawnWolf(x, y) {
+  wolf = { x: x === undefined ? -34 : x,
+    y: y === undefined ? rand(L.FIELD_TOP + 80, L.FIELD_BOT - 80) : y,
+    vx: 0, vy: 0, face: 0, legPh: 0, state: "hunt" };
+  sfx("howl");
+  return wolf;
+}
+
+function penSheep(s) {
+  s.penned = true;
+  var pts = L.scorePoints(L.PEN_POINTS, S.combo, s.golden);
+  S.score += pts; S.penned++; S.chain++;
+  S.combo = L.comboForChain(S.chain);
+  if (s.golden) { S.goldenPenned++; sfx("golden"); buzz(40); }
+  else { sfx("pen"); buzz(14); }
+  addFloat(lay().gateX + 44, lay().gateY - 52, "+" + pts, s.golden ? "#ffd94d" : "#ffffff");
+  burst(s.x, s.y, s.golden ? "#ffd94d" : "#b6ff5e", s.golden ? 22 : 13);
+  recentPen = 0.9;
+}
+function loseSheep(s) {
+  sheep.splice(sheep.indexOf(s), 1);
+  S.lost++; S.hearts--; S.chain = 0; S.combo = 1;
+  shake = 11; flash = 0.45;
+  sfx("lost"); buzz([60, 40, 80]);
+  addFloat(L.clamp(s.x, 80, WW - 80), s.y - 44, "WOLF GOT ONE!", "#ff5566");
+  burst(s.x, s.y, "#ff5566", 18);
+  if (wolf) wolf.state = "flee";
+  if (S.hearts <= 0) endGame();
+}
+function scareWolf() {
+  var pts = L.scorePoints(L.SCARE_POINTS, S.combo, false);
+  S.score += pts; S.scared++;
+  wolf.state = "flee";
+  barkT = 0.5;
+  sfx("bark"); buzz(30);
+  addFloat(L.clamp(wolf.x, 80, WW - 80), wolf.y - 48, "SCARED OFF! +" + pts, "#7fe7ff");
+  burst(wolf.x, wolf.y, "#7fe7ff", 14);
+}
+
+function endGame() {
+  if (S.screen !== "playing") return;
+  S.screen = "over";
+  if (S.hearts === L.MAX_HEARTS) { S.score += L.FLAWLESS_BONUS; S.flawless = true; }
+  if (S.score > S.best) {
+    S.best = S.score;
+    try { localStorage.setItem("neon_shepherd_best", String(S.best)); } catch (e) {}
+  }
+  sfx("over"); buzz(120);
+}
+function startGame() {
+  S = L.makeState();
+  try { S.best = parseInt(localStorage.getItem("neon_shepherd_best") || "0", 10) || 0; } catch (e) {}
+  sheep = []; floats = []; parts = [];
+  elapsed = 0; spawnT = 1.2; sheepIndex = 0;
+  dog.x = 110; dog.y = 400; dog.tx = 110; dog.ty = 400; dog.face = 0;
+  wolf = null; wolfT = L.WOLF_FIRST;
+  recentPen = 0; barkT = 0;
+  S.screen = "playing";
+  sfx("bark"); buzz(20);
+  // opening flock scattered in the field (6th is golden)
+  var ly = lay();
+  for (var i = 0; i < 6; i++) {
+    sheepIndex++;
+    var sx = rand(70, Math.max(120, ly.penX - 130));
+    var sy = rand(L.FIELD_TOP + 70, L.FIELD_BOT - 70);
+    sheep.push({ id: nextId++, x: sx, y: sy, vx: 0, vy: 0,
+      golden: L.isGoldenSheep(sheepIndex), penned: false, face: 0,
+      legPh: Math.random() * 6.28, wanderA: rand(0, Math.PI * 2),
+      wanderT: rand(0.5, 2.5), graze: Math.random() < 0.4, ph: Math.random() * 6.28 });
+  }
+}
+
+// keep an entity out of the pen walls (crossing-based, so the gate
+// gap works). canUseGate=false treats the gate as solid (wolf).
+function collidePen(e, r, px, py, canUseGate) {
+  var ly = lay();
+  // left wall plane x = penX (body stops r away from the fence)
+  if (px < ly.penX && e.x >= ly.penX - r &&
+      e.y > ly.penY0 - r && e.y < ly.penY1 + r) {
+    if (!(canUseGate && L.inGateGap(e.y, WW, r))) e.x = Math.min(e.x, ly.penX - r);
+  }
+  if (px > ly.penX && e.x <= ly.penX + r &&
+      e.y > ly.penY0 - r && e.y < ly.penY1 + r) {
+    if (!(canUseGate && L.inGateGap(e.y, WW, r))) e.x = Math.max(e.x, ly.penX + r);
+  }
+  // top / bottom walls (only within pen x-range)
+  if (e.x > ly.penX && e.x < ly.penRight) {
+    if (py <= ly.penY0 && e.y > ly.penY0 - r && e.y < ly.penY0 + 60) e.y = Math.min(e.y, ly.penY0 - r);
+    if (py >= ly.penY1 && e.y < ly.penY1 + r && e.y > ly.penY1 - 60) e.y = Math.max(e.y, ly.penY1 + r);
+    if (py > ly.penY0 && py < ly.penY1) {
+      if (e.y < ly.penY0 + r && py >= ly.penY0) e.y = ly.penY0 + r;
+      if (e.y > ly.penY1 - r && py <= ly.penY1) e.y = ly.penY1 - r;
+    }
+  }
+}
+function clampField(e, r) {
+  e.x = L.clamp(e.x, L.MARGIN + r, WW - L.MARGIN - r);
+  e.y = L.clamp(e.y, L.FIELD_TOP + r, L.FIELD_BOT - r);
+}
+
+function autoDrive() {
+  var ly = lay();
+  // wolf first: intercept it before it reaches a sheep
+  if (wolf && wolf.state === "hunt") {
+    var prey = L.nearestSheep(sheep, wolf.x, wolf.y);
+    var wolfThreat = prey ? L.dist(wolf.x, wolf.y, prey.x, prey.y) : 999;
+    if (wolfThreat < 210 || L.dist(dog.x, dog.y, wolf.x, wolf.y) < 240) {
+      dog.tx = wolf.x; dog.ty = wolf.y;
+      return;
+    }
+  }
+  // pick the sheep with the cheapest herding trip (dog->behind + sheep->gate)
+  var best = null, bestCost = 1e18, bestBehind = null;
+  var list = unpenned();
+  for (var i = 0; i < list.length; i++) {
+    var s = list[i];
+    var bp = L.behindPoint(s.x, s.y, ly.gateX + 30, ly.gateY, 82);
+    var cost = L.dist(dog.x, dog.y, bp.x, bp.y) + L.dist(s.x, s.y, ly.gateX, ly.gateY) * 0.55
+      - (s.golden ? 90 : 0);
+    if (cost < bestCost) { bestCost = cost; best = s; bestBehind = bp; }
+  }
+  if (!best) { dog.tx = ly.penX - 160; dog.ty = ly.gateY; return; }
+  // if the dog is on the gate side of the sheep, loop around the
+  // nearer flank first so it doesn't push the sheep backwards
+  var gx = ly.gateX + 30 - best.x, gy = ly.gateY - best.y;
+  var gd = Math.sqrt(gx * gx + gy * gy) || 1;
+  gx /= gd; gy /= gd;
+  var relX = dog.x - best.x, relY = dog.y - best.y;
+  var along = relX * gx + relY * gy;
+  if (along > -18 && L.dist(dog.x, dog.y, best.x, best.y) < 190) {
+    var side = (relX * -gy + relY * gx) >= 0 ? 1 : -1;
+    dog.tx = L.clamp(best.x + -gy * side * 130 - gx * 30, 34, WW - 34);
+    dog.ty = L.clamp(best.y + gx * side * 130 - gy * 30, L.FIELD_TOP + 20, L.FIELD_BOT - 20);
+  } else {
+    dog.tx = L.clamp(bestBehind.x, 34, WW - 34);
+    dog.ty = L.clamp(bestBehind.y, L.FIELD_TOP + 20, L.FIELD_BOT - 20);
+  }
+}
+
+function updateSheep(dt, playing) {
+  var ly = lay();
+  for (var i = 0; i < sheep.length; i++) {
+    var s = sheep[i];
+    var px = s.x, py = s.y;
+    var vx = 0, vy = 0;
+    s.wanderT -= dt;
+    if (s.wanderT <= 0) {
+      s.wanderT = rand(0.8, 2.8);
+      s.wanderA = rand(0, Math.PI * 2);
+      s.graze = Math.random() < 0.45;
+    }
+    if (!s.graze) {
+      vx += Math.cos(s.wanderA) * L.WANDER_SPEED;
+      vy += Math.sin(s.wanderA) * L.WANDER_SPEED;
+    }
+    var fleeing = false;
+    if (playing && !s.penned) {
+      var fd = L.fleeVelocity(s.x, s.y, dog.x, dog.y, L.FLEE_R, L.FLEE_SPEED);
+      if (fd.fleeing) { vx += fd.vx; vy += fd.vy; fleeing = true; }
+      if (wolf && wolf.state === "hunt") {
+        var fw = L.fleeVelocity(s.x, s.y, wolf.x, wolf.y, 118, L.FLEE_SPEED);
+        if (fw.fleeing) { vx += fw.vx; vy += fw.vy; fleeing = true; }
+      }
+      // near the pen wall, sheep angle toward the gate opening
+      if (fleeing && s.x > ly.penX - 130 && s.x < ly.penX + 10) {
+        var gdx = ly.gateX + 26 - s.x, gdy = ly.gateY - s.y;
+        var gd2 = Math.sqrt(gdx * gdx + gdy * gdy) || 1;
+        vx += gdx / gd2 * 95; vy += gdy / gd2 * 95;
+      }
+    }
+    // separation so the flock doesn't stack
+    for (var j = 0; j < sheep.length; j++) {
+      if (j === i) continue;
+      var o = sheep[j];
+      var ddx = s.x - o.x, ddy = s.y - o.y;
+      var dd = Math.sqrt(ddx * ddx + ddy * ddy);
+      if (dd > 0.01 && dd < 40) { vx += ddx / dd * 55; vy += ddy / dd * 55; }
+    }
+    var sp = Math.sqrt(vx * vx + vy * vy);
+    var cap = L.FLEE_SPEED * 1.18;
+    if (sp > cap) { vx = vx / sp * cap; vy = vy / sp * cap; sp = cap; }
+    s.vx = vx; s.vy = vy;
+    s.x += vx * dt; s.y += vy * dt;
+    if (sp > 8) {
+      s.face = Math.atan2(vy, vx);
+      s.legPh += dt * sp * 0.11;
+    }
+    if (s.penned) {
+      s.x = L.clamp(s.x, ly.penX + L.SHEEP_R + 4, ly.penRight - L.SHEEP_R);
+      s.y = L.clamp(s.y, ly.penY0 + L.SHEEP_R, ly.penY1 - L.SHEEP_R);
+    } else {
+      collidePen(s, L.SHEEP_R, px, py, true);
+      clampField(s, L.SHEEP_R);
+      if (playing && L.inPen(s.x, s.y, WW)) penSheep(s);
+    }
+  }
+}
+
+function update(dt) {
+  var j, k;
+  for (j = floats.length - 1; j >= 0; j--) {
+    floats[j].t += dt; floats[j].y -= 36 * dt;
+    if (floats[j].t > 1.1) floats.splice(j, 1);
+  }
+  for (k = parts.length - 1; k >= 0; k--) {
+    var pt = parts[k]; pt.t += dt; pt.x += pt.vx * dt; pt.y += pt.vy * dt;
+    pt.vy += 260 * dt; pt.vx *= 0.985;
+    if (pt.t > 0.75) parts.splice(k, 1);
+  }
+  if (shake > 0) shake = Math.max(0, shake - dt * 26);
+  if (flash > 0) flash = Math.max(0, flash - dt * 1.6);
+  if (recentPen > 0) recentPen -= dt;
+  if (barkT > 0) barkT -= dt;
+  pulse += dt;
+  if (S.screen === "title") { updateSheep(dt, false); return; }
+  if (S.screen !== "playing") return;
+
+  elapsed += dt;
+  S.timeLeft = Math.max(0, L.GAME_TIME - elapsed);
+  if (S.timeLeft <= 0) { endGame(); return; }
+
+  // keep the field stocked
+  spawnT -= dt;
+  if (spawnT <= 0) {
+    spawnT = 1.1;
+    if (unpenned().length < L.spawnTargetAt(elapsed)) spawnSheep();
+  }
+  // wolf visits
+  if (!wolf) {
+    wolfT -= dt;
+    if (wolfT <= 0) spawnWolf();
+  }
+
+  if (auto) autoDrive();
+
+  // dog movement: keys override the pointer target
+  var kx = (keys.right ? 1 : 0) - (keys.left ? 1 : 0);
+  var ky = (keys.down ? 1 : 0) - (keys.up ? 1 : 0);
+  var dpx = dog.x, dpy = dog.y;
+  if (kx || ky) {
+    var kd = Math.sqrt(kx * kx + ky * ky);
+    dog.x += kx / kd * L.DOG_SPEED * dt;
+    dog.y += ky / kd * L.DOG_SPEED * dt;
+    dog.tx = dog.x; dog.ty = dog.y;
+    dog.face = Math.atan2(ky, kx);
+    dog.moving = true;
+  } else {
+    var ddx = dog.tx - dog.x, ddy = dog.ty - dog.y;
+    var dd = Math.sqrt(ddx * ddx + ddy * ddy);
+    if (dd > 5) {
+      var step = Math.min(dd, L.DOG_SPEED * dt);
+      dog.x += ddx / dd * step; dog.y += ddy / dd * step;
+      dog.face = Math.atan2(ddy, ddx);
+      dog.moving = true;
+    } else dog.moving = false;
+  }
+  if (dog.moving) dog.run += dt * 13;
+  collidePen(dog, L.DOG_R, dpx, dpy, true);
+  clampField(dog, L.DOG_R);
+
+  updateSheep(dt, true);
+  if (S.screen !== "playing") return;
+
+  // wolf behaviour
+  if (wolf) {
+    var wpx = wolf.x, wpy = wolf.y;
+    if (wolf.state === "hunt") {
+      if (L.dist(dog.x, dog.y, wolf.x, wolf.y) < L.DOG_R + L.WOLF_R + 4) {
+        scareWolf();
+      }
+      var prey = wolf.state === "hunt" ? L.nearestSheep(sheep, wolf.x, wolf.y) : null;
+      if (prey) {
+        var wx = prey.x - wolf.x, wy = prey.y - wolf.y;
+        var wd = Math.sqrt(wx * wx + wy * wy) || 1;
+        wolf.x += wx / wd * L.WOLF_SPEED * dt;
+        wolf.y += wy / wd * L.WOLF_SPEED * dt;
+        wolf.face = Math.atan2(wy, wx);
+        wolf.legPh += dt * 11;
+        if (wd < L.WOLF_R + L.SHEEP_R - 2) {
+          loseSheep(prey);
+          if (S.screen !== "playing") return;
+        }
+      } else if (wolf.state === "hunt") wolf.state = "flee";
+    } else { // fleeing off-screen to the left
+      wolf.x -= L.WOLF_FLEE_SPEED * dt;
+      wolf.face = Math.PI;
+      wolf.legPh += dt * 14;
+      if (wolf.x < -56) {
+        wolf = null;
+        wolfT = L.wolfIntervalAt(elapsed);
+      }
+    }
+    if (wolf) {
+      collidePen(wolf, L.WOLF_R, wpx, wpy, false);
+      wolf.y = L.clamp(wolf.y, L.FIELD_TOP + L.WOLF_R, L.FIELD_BOT - L.WOLF_R);
+      if (wolf.x > WW - L.MARGIN - L.WOLF_R) wolf.x = WW - L.MARGIN - L.WOLF_R;
+    }
+  }
+}
+
+// ---- drawing ----
+function drawBackground() {
+  var g = ctx.createLinearGradient(0, 0, 0, L.H);
+  g.addColorStop(0, "#061a2e"); g.addColorStop(0.5, "#07281f"); g.addColorStop(1, "#0a1f3a");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, WW, L.H);
+  // pasture glow patches
+  ctx.save();
+  for (var p = 0; p < 5; p++) {
+    var px2 = (p * 263 + 90) % 1120, py2 = 180 + (p * 149) % 520;
+    if (px2 > WW) continue;
+    var pg = ctx.createRadialGradient(px2, py2, 6, px2, py2, 150);
+    pg.addColorStop(0, "rgba(64,255,170,0.10)"); pg.addColorStop(1, "rgba(64,255,170,0)");
+    ctx.fillStyle = pg;
+    ctx.beginPath(); ctx.arc(px2, py2, 150, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+  // grass tufts
+  ctx.save();
+  ctx.strokeStyle = "rgba(94,255,180,0.5)"; ctx.lineWidth = 1.8;
+  for (var i = 0; i < tufts.length; i++) {
+    var t = tufts[i];
+    if (t.x > WW) continue;
+    var sway = Math.sin(pulse * 1.6 + t.ph) * 2;
+    ctx.beginPath();
+    ctx.moveTo(t.x, t.y); ctx.lineTo(t.x - 3 + sway, t.y - 8);
+    ctx.moveTo(t.x + 3, t.y); ctx.lineTo(t.x + 3 + sway, t.y - 10);
+    ctx.moveTo(t.x + 6, t.y); ctx.lineTo(t.x + 9 + sway, t.y - 7);
+    ctx.stroke();
+  }
+  ctx.restore();
+  // fireflies / stars
+  ctx.save();
+  for (var m = 0; m < motes.length; m++) {
+    var st = motes[m];
+    if (st.x > WW) continue;
+    ctx.globalAlpha = 0.2 + 0.55 * Math.abs(Math.sin(pulse * 1.5 + st.ph));
+    ctx.fillStyle = "#d8ffe9";
+    ctx.beginPath(); ctx.arc(st.x, st.y, st.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+  // moon
+  ctx.save();
+  var mg = ctx.createRadialGradient(WW - 54, 122, 4, WW - 54, 122, 50);
+  mg.addColorStop(0, "rgba(255,244,200,0.9)"); mg.addColorStop(0.35, "rgba(255,244,200,0.32)");
+  mg.addColorStop(1, "rgba(255,244,200,0)");
+  ctx.fillStyle = mg;
+  ctx.beginPath(); ctx.arc(WW - 54, 122, 50, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#fff4c8";
+  ctx.beginPath(); ctx.arc(WW - 54, 122, 16, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+  // field boundary fence hint
+  ctx.save();
+  ctx.strokeStyle = "rgba(143,127,232,0.35)"; ctx.lineWidth = 2;
+  ctx.setLineDash([8, 8]);
+  ctx.strokeRect(L.MARGIN, L.FIELD_TOP, WW - L.MARGIN * 2, L.FIELD_BOT - L.FIELD_TOP);
+  ctx.setLineDash([]);
+  ctx.restore();
+}
+function fenceRun(x0, y0, x1, y1) {
+  ctx.save();
+  ctx.strokeStyle = "#ffd94d"; ctx.lineWidth = 3.5;
+  ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
+  ctx.strokeStyle = "rgba(255,217,77,0.55)"; ctx.lineWidth = 2.5;
+  var dx = x1 - x0, dy = y1 - y0;
+  var len = Math.sqrt(dx * dx + dy * dy) || 1;
+  var nx = -dy / len * 7, ny = dx / len * 7;
+  ctx.beginPath(); ctx.moveTo(x0 + nx, y0 + ny); ctx.lineTo(x1 + nx, y1 + ny); ctx.stroke();
+  ctx.fillStyle = "#fff4c8";
+  var posts = Math.max(2, Math.round(len / 44));
+  for (var i = 0; i <= posts; i++) {
+    var px3 = x0 + dx * i / posts, py3 = y0 + dy * i / posts;
+    ctx.beginPath(); ctx.arc(px3, py3, 4.5, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+}
+function drawPen() {
+  var ly = lay();
+  ctx.save();
+  // pen floor
+  var g = ctx.createLinearGradient(ly.penX, ly.penY0, ly.penX, ly.penY1);
+  g.addColorStop(0, "rgba(255,217,77,0.13)"); g.addColorStop(1, "rgba(94,255,180,0.10)");
+  ctx.fillStyle = g;
+  ctx.fillRect(ly.penX, ly.penY0, ly.penRight - ly.penX, ly.penY1 - ly.penY0);
+  // hay bales inside
+  ctx.fillStyle = "rgba(255,217,77,0.5)";
+  var bales = [[0.35, 0.16], [0.72, 0.82], [0.4, 0.62]];
+  for (var b = 0; b < bales.length; b++) {
+    var bx = ly.penX + (ly.penRight - ly.penX) * bales[b][0];
+    var by = ly.penY0 + (ly.penY1 - ly.penY0) * bales[b][1];
+    ctx.beginPath(); ctx.arc(bx, by, 15, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = "rgba(122,92,0,0.8)"; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(bx, by, 9, 0, Math.PI * 2); ctx.stroke();
+    ctx.beginPath(); ctx.arc(bx, by, 4, 0, Math.PI * 2); ctx.stroke();
+  }
+  ctx.restore();
+  // fences: top, right, bottom, left with gate gap
+  fenceRun(ly.penX, ly.penY0, ly.penRight, ly.penY0);
+  fenceRun(ly.penRight, ly.penY0, ly.penRight, ly.penY1);
+  fenceRun(ly.penRight, ly.penY1, ly.penX, ly.penY1);
+  fenceRun(ly.penX, ly.penY0, ly.penX, ly.gateY0);
+  fenceRun(ly.penX, ly.gateY1, ly.penX, ly.penY1);
+  // glowing gate posts + chevrons pointing in
+  ctx.save();
+  var glow = 0.6 + 0.4 * Math.sin(pulse * 5);
+  ctx.fillStyle = "#b6ff5e";
+  ctx.globalAlpha = glow;
+  ctx.beginPath(); ctx.arc(ly.penX, ly.gateY0, 8, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(ly.penX, ly.gateY1, 8, 0, Math.PI * 2); ctx.fill();
+  ctx.globalAlpha = 1;
+  ctx.strokeStyle = "#b6ff5e"; ctx.lineWidth = 4;
+  for (var c = 0; c < 2; c++) {
+    var cx2 = ly.penX - 34 - c * 22 + Math.sin(pulse * 5 - c) * 3;
+    ctx.beginPath();
+    ctx.moveTo(cx2, ly.gateY - 16); ctx.lineTo(cx2 + 14, ly.gateY); ctx.lineTo(cx2, ly.gateY + 16);
+    ctx.stroke();
+  }
+  ctx.fillStyle = "#ffd94d"; ctx.font = "bold 17px 'Segoe UI',system-ui,sans-serif";
+  ctx.textAlign = "center";
+  ctx.fillText("PEN", ly.penX + 36, ly.penY0 - 14);
+  ctx.restore();
+}
+function drawSheep(s) {
+  ctx.save();
+  ctx.translate(s.x, s.y);
+  if (s.golden) {
+    var gg = ctx.createRadialGradient(0, 0, 4, 0, 0, 42);
+    gg.addColorStop(0, "rgba(255,217,77,0.55)"); gg.addColorStop(1, "rgba(255,217,77,0)");
+    ctx.fillStyle = gg;
+    ctx.beginPath(); ctx.arc(0, 0, 42, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.rotate(s.face);
+  var moving = Math.sqrt(s.vx * s.vx + s.vy * s.vy) > 14;
+  // legs
+  ctx.strokeStyle = "#3a3f6b"; ctx.lineWidth = 4; ctx.lineCap = "round";
+  var lp = moving ? Math.sin(s.legPh) * 6 : 0;
+  var legs = [[9, -9, lp], [9, 9, -lp], [-10, -9, -lp], [-10, 9, lp]];
+  for (var i = 0; i < legs.length; i++) {
+    ctx.beginPath();
+    ctx.moveTo(legs[i][0], legs[i][1]);
+    ctx.lineTo(legs[i][0] + legs[i][2], legs[i][1] * 1.45);
+    ctx.stroke();
+  }
+  // fluffy body: cluster of circles
+  var wool = s.golden ? "#ffd94d" : "#f4f6ff";
+  var woolDark = s.golden ? "#d9a91f" : "#c3cbf2";
+  var bg = ctx.createRadialGradient(-4, -5, 3, 0, 0, 22);
+  bg.addColorStop(0, wool); bg.addColorStop(1, woolDark);
+  ctx.fillStyle = bg;
+  var puffs = [[0, 0, 17], [-11, -7, 11], [-11, 7, 11], [4, -11, 11], [4, 11, 11], [-15, 0, 10]];
+  for (var p = 0; p < puffs.length; p++) {
+    ctx.beginPath(); ctx.arc(puffs[p][0], puffs[p][1], puffs[p][2], 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.strokeStyle = s.golden ? "#fff4c8" : "#ffffff"; ctx.lineWidth = 1.6;
+  ctx.beginPath(); ctx.arc(0, 0, 17, 0, Math.PI * 2); ctx.stroke();
+  // head
+  ctx.fillStyle = "#2a2f52";
+  ctx.beginPath(); ctx.ellipse(19, 0, 9, 7.5, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = wool;
+  ctx.beginPath(); ctx.arc(15, 0, 6, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#ffffff";
+  ctx.beginPath(); ctx.arc(21, -3, 2.2, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(21, 3, 2.2, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#14103a";
+  ctx.beginPath(); ctx.arc(21.8, -3, 1.1, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(21.8, 3, 1.1, 0, Math.PI * 2); ctx.fill();
+  if (s.golden) {
+    ctx.fillStyle = "#fff4c8"; ctx.font = "bold 15px 'Segoe UI',system-ui,sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("★", -2, 5);
+  }
+  ctx.restore();
+}
+function drawDog() {
+  ctx.save();
+  ctx.translate(dog.x, dog.y);
+  var gg = ctx.createRadialGradient(0, 0, 4, 0, 0, 46);
+  gg.addColorStop(0, "rgba(53,224,255,0.45)"); gg.addColorStop(1, "rgba(53,224,255,0)");
+  ctx.fillStyle = gg;
+  ctx.beginPath(); ctx.arc(0, 0, 46, 0, Math.PI * 2); ctx.fill();
+  ctx.rotate(dog.face);
+  // tail wag
+  var wag = Math.sin(pulse * (dog.moving ? 16 : 7)) * 0.5;
+  ctx.strokeStyle = "#f4f6ff"; ctx.lineWidth = 6; ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.moveTo(-17, 0);
+  ctx.quadraticCurveTo(-27, Math.sin(wag) * 10, -33, Math.sin(wag) * 16 - 4);
+  ctx.stroke();
+  // legs
+  ctx.strokeStyle = "#2a2f52"; ctx.lineWidth = 5;
+  var lp = dog.moving ? Math.sin(dog.run) * 7 : 0;
+  var legs = [[11, -10, lp], [11, 10, -lp], [-12, -10, -lp], [-12, 10, lp]];
+  for (var i = 0; i < legs.length; i++) {
+    ctx.beginPath();
+    ctx.moveTo(legs[i][0], legs[i][1]);
+    ctx.lineTo(legs[i][0] + legs[i][2], legs[i][1] * 1.5);
+    ctx.stroke();
+  }
+  // body: black-and-white border collie
+  var bg = ctx.createLinearGradient(0, -16, 0, 16);
+  bg.addColorStop(0, "#3a4066"); bg.addColorStop(1, "#141a38");
+  ctx.fillStyle = bg;
+  ctx.beginPath(); ctx.ellipse(0, 0, 21, 15, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = "#35e0ff"; ctx.lineWidth = 2.4;
+  ctx.beginPath(); ctx.ellipse(0, 0, 21, 15, 0, 0, Math.PI * 2); ctx.stroke();
+  ctx.fillStyle = "#f4f6ff";
+  ctx.beginPath(); ctx.ellipse(9, 0, 11, 9, 0, 0, Math.PI * 2); ctx.fill();
+  // head + ears + bandana
+  ctx.fillStyle = "#141a38";
+  ctx.beginPath();
+  ctx.moveTo(15, -9); ctx.lineTo(11, -19); ctx.lineTo(21, -13); ctx.closePath(); ctx.fill();
+  ctx.beginPath();
+  ctx.moveTo(15, 9); ctx.lineTo(11, 19); ctx.lineTo(21, 13); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(22, 0, 11, 9.5, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = "#35e0ff"; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.ellipse(22, 0, 11, 9.5, 0, 0, Math.PI * 2); ctx.stroke();
+  ctx.fillStyle = "#f4f6ff";
+  ctx.beginPath(); ctx.ellipse(27, 0, 6.5, 4.6, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#14103a";
+  ctx.beginPath(); ctx.arc(32.5, 0, 2.6, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#35e0ff";
+  ctx.beginPath(); ctx.arc(24, -4.5, 2.1, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(24, 4.5, 2.1, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#ff5da2";
+  ctx.beginPath();
+  ctx.moveTo(13, -11); ctx.lineTo(13, 11); ctx.lineTo(6, 0); ctx.closePath(); ctx.fill();
+  ctx.restore();
+  if (barkT > 0) {
+    ctx.save();
+    ctx.strokeStyle = "rgba(127,231,255," + (barkT * 1.6).toFixed(3) + ")";
+    ctx.lineWidth = 3;
+    for (var r2 = 0; r2 < 3; r2++) {
+      ctx.beginPath();
+      ctx.arc(dog.x, dog.y, 30 + r2 * 15 + (0.5 - barkT) * 36, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+}
+function drawWolf() {
+  if (!wolf) return;
+  ctx.save();
+  ctx.translate(wolf.x, wolf.y);
+  var gg = ctx.createRadialGradient(0, 0, 4, 0, 0, 48);
+  gg.addColorStop(0, "rgba(255,85,102,0.4)"); gg.addColorStop(1, "rgba(255,85,102,0)");
+  ctx.fillStyle = gg;
+  ctx.beginPath(); ctx.arc(0, 0, 48, 0, Math.PI * 2); ctx.fill();
+  ctx.rotate(wolf.face);
+  // tail
+  ctx.strokeStyle = "#4a3a6b"; ctx.lineWidth = 7; ctx.lineCap = "round";
+  ctx.beginPath(); ctx.moveTo(-19, 0); ctx.lineTo(-34, 6); ctx.stroke();
+  // legs
+  ctx.strokeStyle = "#241a42"; ctx.lineWidth = 5;
+  var lp = Math.sin(wolf.legPh) * 7;
+  var legs = [[12, -11, lp], [12, 11, -lp], [-13, -11, -lp], [-13, 11, lp]];
+  for (var i = 0; i < legs.length; i++) {
+    ctx.beginPath();
+    ctx.moveTo(legs[i][0], legs[i][1]);
+    ctx.lineTo(legs[i][0] + legs[i][2], legs[i][1] * 1.5);
+    ctx.stroke();
+  }
+  var bg = ctx.createLinearGradient(0, -17, 0, 17);
+  bg.addColorStop(0, "#5c4a8c"); bg.addColorStop(1, "#241a42");
+  ctx.fillStyle = bg;
+  ctx.beginPath(); ctx.ellipse(0, 0, 23, 16, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = "#ff5566"; ctx.lineWidth = 2.4;
+  ctx.beginPath(); ctx.ellipse(0, 0, 23, 16, 0, 0, Math.PI * 2); ctx.stroke();
+  // head, pointy ears, snout, red eyes
+  ctx.fillStyle = "#241a42";
+  ctx.beginPath();
+  ctx.moveTo(16, -10); ctx.lineTo(12, -22); ctx.lineTo(23, -14); ctx.closePath(); ctx.fill();
+  ctx.beginPath();
+  ctx.moveTo(16, 10); ctx.lineTo(12, 22); ctx.lineTo(23, 14); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(23, 0, 12, 10, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = "#ff5566"; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.ellipse(23, 0, 12, 10, 0, 0, Math.PI * 2); ctx.stroke();
+  ctx.fillStyle = "#3a2a5c";
+  ctx.beginPath(); ctx.ellipse(32, 0, 8, 5, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#ffffff";
+  ctx.beginPath();
+  ctx.moveTo(34, -4); ctx.lineTo(37, -4); ctx.lineTo(35.5, 0); ctx.closePath(); ctx.fill();
+  ctx.beginPath();
+  ctx.moveTo(34, 4); ctx.lineTo(37, 4); ctx.lineTo(35.5, 0); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = "#ff3344";
+  ctx.beginPath(); ctx.arc(25, -5, 2.6, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(25, 5, 2.6, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+  if (wolf.state === "hunt") {
+    ctx.save();
+    ctx.fillStyle = "#ff5566"; ctx.font = "bold 20px 'Segoe UI',system-ui,sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("!", wolf.x, wolf.y - 34 + Math.sin(pulse * 7) * 3);
+    ctx.restore();
+  }
+}
+function drawParts() {
+  ctx.save();
+  for (var i = 0; i < parts.length; i++) {
+    var p = parts[i];
+    ctx.globalAlpha = 1 - p.t / 0.75;
+    ctx.fillStyle = p.col;
+    ctx.beginPath(); ctx.arc(p.x, p.y, Math.max(0.5, 4.5 - p.t * 4), 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+}
+function drawHUD() {
+  ctx.save();
+  ctx.fillStyle = "rgba(5,6,15,0.78)";
+  ctx.fillRect(0, 0, WW, L.HUD_H);
+  ctx.fillStyle = "#b6ff5e";
+  ctx.fillRect(0, L.HUD_H - 2, WW, 2);
+  ctx.textBaseline = "alphabetic";
+  ctx.fillStyle = "#ffffff"; ctx.font = "bold 26px 'Segoe UI',system-ui,sans-serif";
+  ctx.textAlign = "left"; ctx.fillText("SCORE " + S.score, 14, 34);
+  ctx.textAlign = "center";
+  ctx.fillStyle = S.combo > 1 ? "#ffd94d" : "#b6ff5e";
+  ctx.fillText("x" + S.combo, WW / 2, 34);
+  ctx.textAlign = "right";
+  ctx.fillStyle = S.timeLeft <= 10 ? "#ff5566" : "#ffffff";
+  ctx.fillText(Math.ceil(S.timeLeft) + "s", WW - 14, 34);
+  ctx.textAlign = "left"; ctx.font = "22px 'Segoe UI',system-ui,sans-serif";
+  var hearts = "";
+  for (var i = 0; i < L.MAX_HEARTS; i++) hearts += i < S.hearts ? "❤" : "♡";
+  ctx.fillStyle = "#ff5566"; ctx.fillText(hearts, 14, 64);
+  ctx.textAlign = "center"; ctx.fillStyle = "#7fe7ff"; ctx.font = "bold 16px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("PENNED " + S.penned, WW / 2, 64);
+  ctx.textAlign = "right"; ctx.fillStyle = "#b6ff5e"; ctx.font = "15px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("BEST " + S.best, WW - 14, 64);
+  ctx.restore();
+}
+function drawHint() {
+  if (S.screen !== "playing" || elapsed > 9) return;
+  ctx.save();
+  ctx.globalAlpha = elapsed > 7.5 ? (9 - elapsed) / 1.5 : 1;
+  ctx.fillStyle = "rgba(5,6,15,0.72)";
+  var w = Math.min(WW - 24, 452);
+  ctx.beginPath();
+  if (ctx.roundRect) ctx.roundRect(WW / 2 - w / 2, 736, w, 44, 12); else ctx.rect(WW / 2 - w / 2, 736, w, 44);
+  ctx.fill();
+  ctx.fillStyle = "#ffffff"; ctx.font = "bold 16px 'Segoe UI',system-ui,sans-serif";
+  ctx.textAlign = "center";
+  ctx.fillText("Drag the dog BEHIND a sheep to push it in!", WW / 2, 764);
+  ctx.restore();
+}
+function drawTitle() {
+  ctx.save();
+  ctx.fillStyle = "rgba(5,6,15,0.42)";
+  ctx.fillRect(0, 0, WW, L.H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#b6ff5e"; ctx.font = "bold 54px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("NEON SHEPHERD", WW / 2, 64);
+  ctx.fillStyle = "#7fe7ff"; ctx.font = "bold 19px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("60 seconds herding sheep with your dog", WW / 2, 94);
+  ctx.fillStyle = "#ffd94d"; ctx.font = "bold 26px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("TAP TO START", WW / 2, 716);
+  ctx.fillStyle = "#ffffff"; ctx.font = "17px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("Drag to move the dog · sheep flee from it", WW / 2, 744);
+  ctx.fillText("Push them through the gate: 100 x combo · golden 5x", WW / 2, 768);
+  ctx.fillStyle = "#ff8c9e";
+  ctx.fillText("Bark the wolf off — don't let it snatch a sheep!", WW / 2, 792);
+  if (S.best > 0) {
+    ctx.fillStyle = "#b6ff5e"; ctx.font = "18px 'Segoe UI',system-ui,sans-serif";
+    ctx.textAlign = "left"; ctx.fillText("BEST " + S.best, 16, 40);
+  }
+  ctx.restore();
+}
+function drawOver() {
+  ctx.save();
+  ctx.fillStyle = "rgba(5,6,15,0.84)";
+  ctx.fillRect(0, 0, WW, L.H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#b6ff5e"; ctx.font = "bold 44px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText(S.hearts <= 0 ? "FLOCK SCATTERED!" : "TIME'S UP", WW / 2, 280);
+  ctx.fillStyle = "#ffffff"; ctx.font = "bold 34px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("SCORE " + S.score, WW / 2, 350);
+  ctx.fillStyle = "#b6ff5e"; ctx.font = "20px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("BEST " + S.best + "  ·  PENNED " + S.penned + "  ·  LOST " + S.lost, WW / 2, 392);
+  ctx.fillStyle = "#ffd94d"; ctx.font = "20px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("GOLDEN " + S.goldenPenned + "  ·  WOLF SCARED " + S.scared, WW / 2, 424);
+  if (S.flawless) {
+    ctx.fillStyle = "#ffd94d"; ctx.font = "bold 22px 'Segoe UI',system-ui,sans-serif";
+    ctx.fillText("FLAWLESS +500 — every sheep safe!", WW / 2, 464);
+  }
+  ctx.fillStyle = "#ffd94d"; ctx.font = "bold 26px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("TAP TO HERD AGAIN", WW / 2, 540);
+  ctx.restore();
+}
+function drawFloats() {
+  ctx.save();
+  ctx.textAlign = "center"; ctx.font = "bold 23px 'Segoe UI',system-ui,sans-serif";
+  for (var i = 0; i < floats.length; i++) {
+    var f = floats[i];
+    ctx.globalAlpha = 1 - f.t / 1.1;
+    ctx.fillStyle = f.col;
+    ctx.fillText(f.txt, f.x, f.y);
+  }
+  ctx.restore();
+}
+function draw() {
+  ctx.setTransform(dpr * scale, 0, 0, dpr * scale, dpr * ox, dpr * oy);
+  if (shake > 0) ctx.translate(rand(-shake, shake), rand(-shake, shake));
+  ctx.save();
+  ctx.beginPath(); ctx.rect(0, 0, WW, L.H); ctx.clip();
+  drawBackground();
+  drawPen();
+  var sorted = sheep.slice().sort(function (a, b) { return a.y - b.y; });
+  for (var i = 0; i < sorted.length; i++) drawSheep(sorted[i]);
+  drawWolf();
+  drawDog();
+  drawParts();
+  drawFloats();
+  drawHint();
+  if (S.screen === "playing" || S.screen === "over") drawHUD();
+  if (S.screen === "title") drawTitle();
+  if (S.screen === "over") drawOver();
+  if (flash > 0) {
+    ctx.fillStyle = "rgba(255,60,80," + (flash * 0.4).toFixed(3) + ")";
+    ctx.fillRect(0, 0, WW, L.H);
+  }
+  ctx.restore();
+}
+
+// ---- input ----
+function toWorld(cx, cy) {
+  var r = canvas.getBoundingClientRect();
+  return { x: (cx - r.left - ox) / scale, y: (cy - r.top - oy) / scale };
+}
+var dragging = false;
+function onDown(cx, cy) {
+  var w = toWorld(cx, cy);
+  if (S.screen === "title" || S.screen === "over") { startGame(); return; }
+  dragging = true;
+  dog.tx = L.clamp(w.x, 30, WW - 30);
+  dog.ty = L.clamp(w.y, L.FIELD_TOP + 10, L.FIELD_BOT - 10);
+}
+function onMove(cx, cy) {
+  if (!dragging || S.screen !== "playing") return;
+  var w = toWorld(cx, cy);
+  dog.tx = L.clamp(w.x, 30, WW - 30);
+  dog.ty = L.clamp(w.y, L.FIELD_TOP + 10, L.FIELD_BOT - 10);
+}
+canvas.addEventListener("pointerdown", function (e) { e.preventDefault(); onDown(e.clientX, e.clientY); });
+canvas.addEventListener("pointermove", function (e) { e.preventDefault(); onMove(e.clientX, e.clientY); });
+window.addEventListener("pointerup", function () { dragging = false; });
+window.addEventListener("keydown", function (e) {
+  if (e.key === "ArrowLeft" || e.key === "a" || e.key === "A") { e.preventDefault(); keys.left = true; }
+  if (e.key === "ArrowRight" || e.key === "d" || e.key === "D") { e.preventDefault(); keys.right = true; }
+  if (e.key === "ArrowUp" || e.key === "w" || e.key === "W") { e.preventDefault(); keys.up = true; }
+  if (e.key === "ArrowDown" || e.key === "s" || e.key === "S") { e.preventDefault(); keys.down = true; }
+  if (e.key === " " || e.key === "Enter") {
+    e.preventDefault();
+    if (S.screen !== "playing") startGame();
+  }
+  if (e.key === "m" || e.key === "M") {
+    muted = !muted;
+    try { localStorage.setItem("neon_shepherd_mute", muted ? "1" : "0"); } catch (err) {}
+  }
+});
+window.addEventListener("keyup", function (e) {
+  if (e.key === "ArrowLeft" || e.key === "a" || e.key === "A") keys.left = false;
+  if (e.key === "ArrowRight" || e.key === "d" || e.key === "D") keys.right = false;
+  if (e.key === "ArrowUp" || e.key === "w" || e.key === "W") keys.up = false;
+  if (e.key === "ArrowDown" || e.key === "s" || e.key === "S") keys.down = false;
+});
+
+// ---- debug hooks for automated checks ----
+window.__shepherdState = S;
+var debugHooks = {
+  state: function () {
+    var ly = lay();
+    return { screen: S.screen, score: S.score, best: S.best, combo: S.combo,
+      chain: S.chain, penned: S.penned, goldenPenned: S.goldenPenned,
+      lost: S.lost, scared: S.scared,
+      hearts: S.hearts, timeLeft: S.timeLeft,
+      elapsed: Math.round(elapsed * 10) / 10,
+      dog: { x: Math.round(dog.x), y: Math.round(dog.y), moving: dog.moving },
+      sheep: sheep.map(function (s) {
+        return { id: s.id, x: Math.round(s.x), y: Math.round(s.y),
+          golden: s.golden, penned: s.penned };
+      }),
+      unpennedCount: unpenned().length,
+      wolf: wolf ? { x: Math.round(wolf.x), y: Math.round(wolf.y), state: wolf.state } : null,
+      gate: { x: ly.gateX, y: ly.gateY, y0: ly.gateY0, y1: ly.gateY1 },
+      pen: { x: ly.penX, right: ly.penRight, y0: ly.penY0, y1: ly.penY1 },
+      floatCount: floats.length,
+      recentPen: recentPen > 0,
+      worldW: WW };
+  },
+  start: function () { startGame(); return this.state(); },
+  moveDogTo: function (x, y) { dog.tx = x; dog.ty = y; return this.state(); },
+  placeDog: function (x, y) { dog.x = x; dog.y = y; dog.tx = x; dog.ty = y; return this.state(); },
+  spawnSheep: function (x, y, golden) {
+    var s = spawnSheep(x, y, golden);
+    return { id: s.id, x: s.x, y: s.y, golden: s.golden };
+  },
+  spawnWolf: function (x, y) { spawnWolf(x, y); return this.state(); },
+  setAuto: function (b) { auto = !!b; if (auto && S.screen === "title") startGame(); },
+  setChain: function (n) { S.chain = n; S.combo = L.comboForChain(n); },
+  clearSheep: function () { sheep = []; return this.state(); },
+  clearWolf: function () { wolf = null; wolfT = 999; return this.state(); },
+  // deterministic pen: sheep just outside the gate, dog behind it
+  debugPen: function (golden) {
+    var ly = lay();
+    var s = spawnSheep(ly.gateX - 34, ly.gateY, !!golden);
+    dog.x = ly.gateX - 104; dog.y = ly.gateY;
+    dog.tx = ly.gateX + 40; dog.ty = ly.gateY;
+    return { id: s.id, golden: s.golden };
+  },
+  // deterministic wolf catch: wolf on top of a lone sheep, dog far away
+  debugWolfCatch: function () {
+    var s = spawnSheep(200, 400, false);
+    dog.x = 70; dog.y = 700; dog.tx = 70; dog.ty = 700;
+    spawnWolf(212, 400);
+    return { id: s.id };
+  },
+  // deterministic scare: wolf next to the dog
+  debugScare: function () {
+    spawnWolf(dog.x + 30, dog.y);
+    return this.state();
+  }
+};
+window.__game = debugHooks;
+window.__shepherdDebug = debugHooks;
+
+// ---- main loop ----
+var last = 0;
+function frame(ts) {
+  var dt = Math.min(0.05, (ts - last) / 1000 || 0.016);
+  last = ts;
+  update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+// decorative title flock
+dog.x = 105; dog.y = 470; dog.tx = 105; dog.ty = 470; dog.face = -0.4;
+spawnSheep(190, 330, false); spawnSheep(255, 430, false);
+spawnSheep(170, 540, false); spawnSheep(300, 300, true);
+spawnSheep(330, 560, false);
+if (window.location.search.indexOf("auto=1") !== -1) {
+  auto = true;
+  startGame();
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
