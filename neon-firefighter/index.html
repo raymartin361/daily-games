@@ -1,0 +1,940 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Neon Firefighter — Day 82</title>
+<meta name="description" content="Neon Firefighter — 60 seconds dousing a burning neon tower! Hold to spray, slide to aim the hose, put out window fires for 100 x combo. Golden fires pay 5x — don't let a window burn out!">
+<script data-goatcounter="https://raymartin.goatcounter.com/count" async src="//gc.zgo.at/count.js"></script>
+<style>
+html,body{overflow:hidden;position:fixed;width:100%;overscroll-behavior:none}
+html,body{height:100%;margin:0;padding:0;background:#05060f;touch-action:none;-webkit-user-select:none;user-select:none;font-family:'Segoe UI',system-ui,sans-serif}
+#c{position:fixed;inset:0;display:block;touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+/* Neon Firefighter — Day 82. A 60-second tower firefighting game.
+   Windows of a neon tower keep catching fire. HOLD anywhere to
+   spray the hose and SLIDE to aim: the truck rolls to your finger
+   and the height of your touch sets the water pressure, so touch
+   high to reach the top floors. Soak a fire out for 100 x combo;
+   chain 4 to raise the combo x1->x5. Every 6th fire is GOLDEN
+   (tougher, burns faster, pays 5x). A fire left burning too long
+   burns its window out: -1 heart, combo reset (3 hearts). The
+   tank drains while you spray and refills when you let go — run
+   it dry and the pump locks until it recovers. Flawless +500.
+   Best score saved. Arrows / A D move, SPACE sprays, M mutes. */
+if (typeof document !== "undefined") {
+  document.addEventListener("touchmove", function (e) { e.preventDefault(); }, { passive: false });
+}
+
+//LOGIC-START
+var FirefighterLogic = (function () {
+  var W = 480, H = 800;
+  var GAME_TIME = 60, MAX_HEARTS = 3;
+  var HUD_H = 76;
+  var DOUSE_POINTS = 100;
+  var GOLD_EVERY = 6;
+  var FLAWLESS_BONUS = 500;
+  var ROWS = 5;
+  var BUILD_TOP = 118, BUILD_BOT = 636;
+  var NOZZLE_Y = 678, GROUND_Y = 742;
+  var TRUCK_SPEED = 560;
+  var GRAVITY = 520;
+  var TANK_MAX = 100, TANK_DRAIN = 17, TANK_REFILL = 32, TANK_LOCK_AT = 0, TANK_UNLOCK_AT = 28;
+  var PARTICLE_DAMAGE = 0.02;
+  var CHAR_TIME = 7;
+
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  // WIDE PLAYFIELD: world width scales with the viewport on wide screens
+  // (min 480 so mobile is unchanged), like Neon Shepherd.
+  function computeWorld(vw) {
+    var w = Math.round(vw * 0.92);
+    if (w < 480) w = 480;
+    if (w > 1120) w = 1120;
+    return { w: w, h: 800 };
+  }
+  function makeState() {
+    return { screen: "title", score: 0, best: 0, combo: 1, chain: 0,
+      doused: 0, goldenDoused: 0, burnedOut: 0,
+      hearts: MAX_HEARTS, timeLeft: GAME_TIME, flawless: false };
+  }
+  function comboForChain(chain) {
+    var c = 1 + Math.floor(chain / 4);
+    return c > 5 ? 5 : c;
+  }
+  function scorePoints(base, combo, golden) {
+    return base * combo * (golden ? 5 : 1);
+  }
+  function isGoldenFire(n) { return n > 0 && n % GOLD_EVERY === 0; }
+  // difficulty ramps over the minute
+  function spawnIntervalAt(t) {
+    return 2.4 - 1.15 * (clamp(t, 0, GAME_TIME) / GAME_TIME);
+  }
+  function maxFiresAt(t) { return t < 18 ? 3 : (t < 40 ? 4 : 6); }
+  function burnTimeAt(t, golden) {
+    var base = 16 - 5 * (clamp(t, 0, GAME_TIME) / GAME_TIME);
+    return golden ? base * 0.82 : base;
+  }
+  function fireHp(golden) { return golden ? 1.45 : 1; }
+  function colsFor(ww) { return ww < 680 ? 4 : (ww < 950 ? 6 : 8); }
+  // building + window grid for a world width
+  function layout(ww) {
+    var bx = 34, bw = ww - 68;
+    var cols = colsFor(ww);
+    var cellW = bw / cols, cellH = (BUILD_BOT - BUILD_TOP) / ROWS;
+    return { bx: bx, bw: bw, by: BUILD_TOP, bh: BUILD_BOT - BUILD_TOP,
+      cols: cols, rows: ROWS, cellW: cellW, cellH: cellH,
+      winW: Math.min(64, cellW * 0.58), winH: cellH * 0.62 };
+  }
+  function windowRect(ww, col, row) {
+    var lay = layout(ww);
+    var cx = lay.bx + lay.cellW * (col + 0.5);
+    var cy = lay.by + lay.cellH * (row + 0.5);
+    return { x: cx - lay.winW / 2, y: cy - lay.winH / 2,
+      w: lay.winW, h: lay.winH, cx: cx, cy: cy };
+  }
+  function pointInRect(x, y, r, pad) {
+    var p = pad || 0;
+    return x >= r.x - p && x <= r.x + r.w + p && y >= r.y - p && y <= r.y + r.h + p;
+  }
+  // touch height -> spray power 0..1 (touch near the top = full pressure)
+  function powerForAimY(aimY) {
+    return clamp((NOZZLE_Y - aimY) / (NOZZLE_Y - 120), 0.12, 1);
+  }
+  // initial vertical speed of a water particle at a given power
+  function spraySpeed(power) { return 470 + 380 * clamp(power, 0, 1); }
+  // highest y a particle launched from the nozzle can reach
+  function sprayReachY(power) {
+    var v = spraySpeed(power);
+    return NOZZLE_Y - (v * v) / (2 * GRAVITY);
+  }
+  // tank step: returns {tank, locked}; spraying drains, resting refills,
+  // a dry tank locks the pump until it recovers past the unlock level.
+  function tankStep(tank, locked, spraying, dt) {
+    if (spraying && !locked) tank -= TANK_DRAIN * dt;
+    else tank += TANK_REFILL * dt;
+    tank = clamp(tank, 0, TANK_MAX);
+    if (tank <= TANK_LOCK_AT) locked = true;
+    else if (locked && tank >= TANK_UNLOCK_AT) locked = false;
+    return { tank: tank, locked: locked };
+  }
+  // fire urgency 0..1 (1 = about to burn out)
+  function urgency(age, burnTime) { return clamp(age / burnTime, 0, 1); }
+  return { W: W, H: H, GAME_TIME: GAME_TIME, MAX_HEARTS: MAX_HEARTS,
+    HUD_H: HUD_H, DOUSE_POINTS: DOUSE_POINTS, GOLD_EVERY: GOLD_EVERY,
+    FLAWLESS_BONUS: FLAWLESS_BONUS, ROWS: ROWS,
+    BUILD_TOP: BUILD_TOP, BUILD_BOT: BUILD_BOT,
+    NOZZLE_Y: NOZZLE_Y, GROUND_Y: GROUND_Y, TRUCK_SPEED: TRUCK_SPEED,
+    GRAVITY: GRAVITY, TANK_MAX: TANK_MAX, TANK_DRAIN: TANK_DRAIN,
+    TANK_REFILL: TANK_REFILL, TANK_UNLOCK_AT: TANK_UNLOCK_AT,
+    PARTICLE_DAMAGE: PARTICLE_DAMAGE, CHAR_TIME: CHAR_TIME,
+    clamp: clamp, computeWorld: computeWorld, makeState: makeState,
+    comboForChain: comboForChain, scorePoints: scorePoints,
+    isGoldenFire: isGoldenFire, spawnIntervalAt: spawnIntervalAt,
+    maxFiresAt: maxFiresAt, burnTimeAt: burnTimeAt, fireHp: fireHp,
+    colsFor: colsFor, layout: layout, windowRect: windowRect,
+    pointInRect: pointInRect, powerForAimY: powerForAimY,
+    spraySpeed: spraySpeed, sprayReachY: sprayReachY,
+    tankStep: tankStep, urgency: urgency };
+})();
+//LOGIC-END
+
+var L = FirefighterLogic;
+var canvas = document.getElementById("c");
+var ctx = canvas.getContext("2d");
+var vw = 0, vh = 0, dpr = 1, scale = 1, ox = 0, oy = 0;
+var WW = 480, WD = L.computeWorld(480);
+var S = L.makeState();
+try { S.best = parseInt(localStorage.getItem("neon_firefighter_best") || "0", 10) || 0; } catch (e) {}
+var fires = [], drops = [], floats = [], parts = [], smokes = [];
+var charred = {}; // "col,row" -> seconds left charred
+var stars = [];
+for (var si = 0; si < 70; si++) stars.push({ x: Math.random() * 1120, y: Math.random() * 640, r: Math.random() * 1.5 + 0.5, ph: Math.random() * 6.28 });
+var elapsed = 0, spawnT = 0, fireIndex = 0, nextId = 1;
+var truck = { x: 240, tx: 240, wheel: 0 };
+var aimY = 300, spraying = false, wantSpray = false;
+var tank = L.TANK_MAX, pumpLocked = false;
+var keys = {};
+var shake = 0, flash = 0, auto = false, pulse = 0, sprayAcc = 0;
+
+function resize() {
+  vw = window.innerWidth; vh = window.innerHeight;
+  dpr = Math.min(2, window.devicePixelRatio || 1);
+  canvas.width = vw * dpr; canvas.height = vh * dpr;
+  canvas.style.width = vw + "px"; canvas.style.height = vh + "px";
+  WD = L.computeWorld(vw);
+  WW = WD.w;
+  scale = Math.min(vw / WW, vh / L.H);
+  ox = (vw - WW * scale) / 2; oy = (vh - L.H * scale) / 2;
+  truck.x = L.clamp(truck.x, 60, WW - 60);
+  truck.tx = L.clamp(truck.tx, 60, WW - 60);
+}
+window.addEventListener("resize", resize);
+window.addEventListener("orientationchange", resize);
+resize();
+
+var AC = null, muted = false;
+try { muted = localStorage.getItem("neon_firefighter_mute") === "1"; } catch (e) {}
+function ac() {
+  if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
+  if (AC && AC.state === "suspended") AC.resume();
+  return AC;
+}
+function tone(freq, dur, type, vol, slideTo) {
+  if (muted) return;
+  var a = ac(); if (!a) return;
+  var o = a.createOscillator(), g = a.createGain();
+  o.type = type || "sine"; o.frequency.setValueAtTime(freq, a.currentTime);
+  if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, a.currentTime + dur);
+  g.gain.setValueAtTime(vol || 0.12, a.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, a.currentTime + dur);
+  o.connect(g); g.connect(a.destination);
+  o.start(); o.stop(a.currentTime + dur);
+}
+function sfx(name) {
+  if (name === "douse") { tone(880, 0.1, "triangle", 0.13, 1320); setTimeout(function () { tone(1175, 0.12, "triangle", 0.11, 1568); }, 70); }
+  else if (name === "golden") { tone(660, 0.1, "triangle", 0.14); setTimeout(function () { tone(880, 0.1, "triangle", 0.14); }, 70); setTimeout(function () { tone(1320, 0.16, "triangle", 0.14); }, 140); }
+  else if (name === "ignite") { tone(196, 0.22, "sawtooth", 0.05, 392); }
+  else if (name === "burnout") { tone(220, 0.4, "square", 0.14, 55); }
+  else if (name === "lock") { tone(330, 0.14, "square", 0.1, 220); }
+  else if (name === "siren") { tone(659, 0.16, "triangle", 0.11); setTimeout(function () { tone(494, 0.16, "triangle", 0.11); }, 170); setTimeout(function () { tone(659, 0.16, "triangle", 0.11); }, 340); }
+  else if (name === "over") { tone(523, 0.15, "triangle", 0.12); setTimeout(function () { tone(659, 0.15, "triangle", 0.12); }, 150); setTimeout(function () { tone(784, 0.25, "triangle", 0.12); }, 300); }
+}
+function buzz(p) { try { if (navigator.vibrate) navigator.vibrate(p); } catch (e) {} }
+
+function rand(a, b) { return a + Math.random() * (b - a); }
+function addFloat(x, y, txt, col) { floats.push({ x: x, y: y, txt: txt, col: col, t: 0 }); }
+function burst(x, y, col, n, up) {
+  for (var i = 0; i < n; i++) {
+    var a = Math.random() * Math.PI * 2, sp = rand(40, 210);
+    parts.push({ x: x, y: y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - (up || 60), t: 0, col: col });
+  }
+}
+function fireKey(col, row) { return col + "," + row; }
+function fireAt(col, row) {
+  for (var i = 0; i < fires.length; i++) if (fires[i].col === col && fires[i].row === row) return fires[i];
+  return null;
+}
+function spawnFire(col, row, golden) {
+  fireIndex++;
+  var lay = L.layout(WW);
+  if (col === undefined) {
+    // pick a free, uncharred window (a few tries, then give up)
+    var placed = false;
+    for (var tries = 0; tries < 24 && !placed; tries++) {
+      col = Math.floor(Math.random() * lay.cols);
+      row = Math.floor(Math.random() * lay.rows);
+      if (!fireAt(col, row) && !charred[fireKey(col, row)]) placed = true;
+    }
+    if (!placed) return null;
+    golden = L.isGoldenFire(fireIndex);
+  }
+  var f = { id: nextId++, col: col, row: row, golden: !!golden,
+    hp: L.fireHp(!!golden), maxHp: L.fireHp(!!golden),
+    age: 0, burnTime: L.burnTimeAt(elapsed, !!golden),
+    ph: Math.random() * 6.28, smokeT: 0 };
+  fires.push(f);
+  sfx("ignite");
+  return f;
+}
+function douseFire(f) {
+  fires.splice(fires.indexOf(f), 1);
+  var r = L.windowRect(WW, f.col, f.row);
+  var pts = L.scorePoints(L.DOUSE_POINTS, S.combo, f.golden);
+  S.score += pts; S.doused++; S.chain++;
+  S.combo = L.comboForChain(S.chain);
+  if (f.golden) { S.goldenDoused++; sfx("golden"); buzz(40); }
+  else { sfx("douse"); buzz(14); }
+  addFloat(r.cx, r.y - 14, "+" + pts, f.golden ? "#ffd94d" : "#ffffff");
+  burst(r.cx, r.cy, f.golden ? "#ffd94d" : "#7fe7ff", f.golden ? 24 : 15, 130);
+  for (var i = 0; i < 7; i++) smokes.push({ x: r.cx + rand(-16, 16), y: r.cy - 8, vx: rand(-9, 9), vy: rand(-58, -34), r: rand(7, 13), t: 0, steam: true });
+}
+function burnoutFire(f) {
+  fires.splice(fires.indexOf(f), 1);
+  var r = L.windowRect(WW, f.col, f.row);
+  charred[fireKey(f.col, f.row)] = L.CHAR_TIME;
+  S.burnedOut++; S.hearts--; S.chain = 0; S.combo = 1;
+  shake = 11; flash = 0.45;
+  sfx("burnout"); buzz([60, 40, 80]);
+  addFloat(L.clamp(r.cx, 92, WW - 92), r.y - 16, "BURNED OUT!", "#ff5566");
+  burst(r.cx, r.cy, "#ff7a3c", 20, 90);
+  if (S.hearts <= 0) endGame();
+}
+function endGame() {
+  if (S.screen !== "playing") return;
+  S.screen = "over";
+  spraying = false; wantSpray = false;
+  if (S.hearts === L.MAX_HEARTS) { S.score += L.FLAWLESS_BONUS; S.flawless = true; }
+  if (S.score > S.best) {
+    S.best = S.score;
+    try { localStorage.setItem("neon_firefighter_best", String(S.best)); } catch (e) {}
+  }
+  sfx("over"); buzz(120);
+}
+function startGame() {
+  S = L.makeState();
+  try { S.best = parseInt(localStorage.getItem("neon_firefighter_best") || "0", 10) || 0; } catch (e) {}
+  fires = []; drops = []; floats = []; parts = []; smokes = []; charred = {};
+  elapsed = 0; spawnT = 2.2; fireIndex = 0;
+  truck.x = WW / 2; truck.tx = WW / 2;
+  aimY = 300; spraying = false; wantSpray = false;
+  tank = L.TANK_MAX; pumpLocked = false;
+  S.screen = "playing";
+  sfx("siren"); buzz(20);
+  spawnFire(); spawnFire();
+}
+
+function autoDrive() {
+  // most urgent fire first (golden gets a nudge)
+  var best = null, bestU = -1;
+  for (var i = 0; i < fires.length; i++) {
+    var f = fires[i];
+    var u = L.urgency(f.age, f.burnTime) + (f.golden ? 0.12 : 0);
+    if (u > bestU) { bestU = u; best = f; }
+  }
+  if (!best) { wantSpray = false; return; }
+  var r = L.windowRect(WW, best.col, best.row);
+  truck.tx = L.clamp(r.cx, 60, WW - 60);
+  aimY = r.cy;
+  wantSpray = Math.abs(truck.x - r.cx) < 34 && !pumpLocked;
+}
+
+function update(dt) {
+  var j, k;
+  for (j = floats.length - 1; j >= 0; j--) {
+    floats[j].t += dt; floats[j].y -= 36 * dt;
+    if (floats[j].t > 1.1) floats.splice(j, 1);
+  }
+  for (k = parts.length - 1; k >= 0; k--) {
+    var pt = parts[k]; pt.t += dt; pt.x += pt.vx * dt; pt.y += pt.vy * dt;
+    pt.vy += 300 * dt; pt.vx *= 0.985;
+    if (pt.t > 0.75) parts.splice(k, 1);
+  }
+  for (k = smokes.length - 1; k >= 0; k--) {
+    var sm = smokes[k]; sm.t += dt;
+    sm.x += sm.vx * dt + Math.sin(pulse * 2 + sm.y * 0.05) * 7 * dt;
+    sm.y += sm.vy * dt; sm.r += 6 * dt;
+    if (sm.t > 1.9) smokes.splice(k, 1);
+  }
+  if (shake > 0) shake = Math.max(0, shake - dt * 26);
+  if (flash > 0) flash = Math.max(0, flash - dt * 1.6);
+  pulse += dt;
+  if (S.screen !== "playing") {
+    // title / over: keep decorative fires flickering and smoking
+    for (var ti = 0; ti < fires.length; ti++) {
+      fires[ti].smokeT -= dt;
+      if (fires[ti].smokeT <= 0) {
+        fires[ti].smokeT = 0.22;
+        var tr = L.windowRect(WW, fires[ti].col, fires[ti].row);
+        smokes.push({ x: tr.cx + rand(-12, 12), y: tr.y - 4, vx: rand(-7, 7), vy: rand(-46, -30), r: rand(6, 11), t: 0, steam: false });
+      }
+    }
+    updateDrops(dt, false);
+    return;
+  }
+
+  elapsed += dt;
+  S.timeLeft = Math.max(0, L.GAME_TIME - elapsed);
+  if (S.timeLeft <= 0) { endGame(); return; }
+
+  // charred windows cool down
+  for (var key in charred) {
+    charred[key] -= dt;
+    if (charred[key] <= 0) delete charred[key];
+  }
+  // new fires
+  spawnT -= dt;
+  if (spawnT <= 0) {
+    spawnT = L.spawnIntervalAt(elapsed) * rand(0.82, 1.18);
+    if (fires.length < L.maxFiresAt(elapsed)) spawnFire();
+  }
+  if (auto) autoDrive();
+
+  // truck movement: keys override the pointer target
+  var kx = (keys.right ? 1 : 0) - (keys.left ? 1 : 0);
+  if (kx) {
+    truck.x += kx * L.TRUCK_SPEED * dt;
+    truck.tx = truck.x;
+  } else {
+    var dx = truck.tx - truck.x;
+    var step = L.clamp(dx, -L.TRUCK_SPEED * dt, L.TRUCK_SPEED * dt);
+    truck.x += step;
+    truck.wheel += step * 0.06;
+  }
+  truck.x = L.clamp(truck.x, 60, WW - 60);
+  if (keys.spray) wantSpray = true;
+  else if (!auto && !dragging) wantSpray = false;
+
+  // tank + pump lock
+  var wasLocked = pumpLocked;
+  var ts = L.tankStep(tank, pumpLocked, wantSpray && !pumpLocked, dt);
+  tank = ts.tank; pumpLocked = ts.locked;
+  if (pumpLocked && !wasLocked) { sfx("lock"); addFloat(truck.x, L.NOZZLE_Y - 64, "PUMP LOCKED!", "#ffd94d"); }
+  spraying = wantSpray && !pumpLocked;
+
+  // emit water
+  if (spraying) {
+    sprayAcc += dt * 80;
+    var power = L.powerForAimY(aimY);
+    while (sprayAcc >= 1) {
+      sprayAcc -= 1;
+      drops.push({ x: truck.x + rand(-3, 3), y: L.NOZZLE_Y,
+        vx: rand(-52, 52), vy: -L.spraySpeed(power) * rand(0.94, 1.03), t: 0 });
+    }
+  } else sprayAcc = 0;
+
+  updateDrops(dt, true);
+
+  // fires age, smoke, burn out
+  for (var i = fires.length - 1; i >= 0; i--) {
+    var f = fires[i];
+    f.age += dt;
+    f.smokeT -= dt;
+    if (f.smokeT <= 0) {
+      f.smokeT = 0.16;
+      var r = L.windowRect(WW, f.col, f.row);
+      smokes.push({ x: r.cx + rand(-13, 13), y: r.y - 4, vx: rand(-8, 8), vy: rand(-52, -34), r: rand(6, 12), t: 0, steam: false });
+    }
+    if (f.age >= f.burnTime) {
+      burnoutFire(f);
+      if (S.screen !== "playing") return;
+    }
+  }
+}
+function updateDrops(dt, canDouse) {
+  for (var i = drops.length - 1; i >= 0; i--) {
+    var d = drops[i];
+    d.t += dt;
+    d.vy += L.GRAVITY * dt;
+    d.x += d.vx * dt; d.y += d.vy * dt;
+    var dead = d.t > 2.4 || d.y > L.GROUND_Y + 8 || d.x < -10 || d.x > WW + 10;
+    if (!dead && canDouse) {
+      for (var j = 0; j < fires.length; j++) {
+        var f = fires[j];
+        var r = L.windowRect(WW, f.col, f.row);
+        if (L.pointInRect(d.x, d.y, r, 7)) {
+          f.hp -= L.PARTICLE_DAMAGE;
+          dead = true;
+          if (Math.random() < 0.3) {
+            smokes.push({ x: d.x, y: d.y - 6, vx: rand(-12, 12), vy: rand(-52, -30), r: rand(5, 9), t: 0, steam: true });
+          }
+          if (f.hp <= 0) douseFire(f);
+          break;
+        }
+      }
+    }
+    if (dead) drops.splice(i, 1);
+  }
+}
+
+// ---- drawing ----
+function drawBackground() {
+  var g = ctx.createLinearGradient(0, 0, 0, L.H);
+  g.addColorStop(0, "#070a24"); g.addColorStop(0.55, "#0a1030"); g.addColorStop(1, "#160b26");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, WW, L.H);
+  ctx.save();
+  for (var m = 0; m < stars.length; m++) {
+    var st = stars[m];
+    if (st.x > WW) continue;
+    ctx.globalAlpha = 0.25 + 0.6 * Math.abs(Math.sin(pulse * 1.4 + st.ph));
+    ctx.fillStyle = "#dfe9ff";
+    ctx.beginPath(); ctx.arc(st.x, st.y, st.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+  // moon
+  ctx.save();
+  var mg = ctx.createRadialGradient(WW - 52, 112, 4, WW - 52, 112, 46);
+  mg.addColorStop(0, "rgba(255,244,200,0.85)"); mg.addColorStop(0.4, "rgba(255,244,200,0.28)");
+  mg.addColorStop(1, "rgba(255,244,200,0)");
+  ctx.fillStyle = mg;
+  ctx.beginPath(); ctx.arc(WW - 52, 112, 46, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#fff4c8";
+  ctx.beginPath(); ctx.arc(WW - 52, 112, 14, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+function drawBuilding() {
+  var lay = L.layout(WW);
+  ctx.save();
+  // tower body
+  var g = ctx.createLinearGradient(lay.bx, lay.by, lay.bx, lay.by + lay.bh);
+  g.addColorStop(0, "#1b2050"); g.addColorStop(1, "#12163c");
+  ctx.fillStyle = g;
+  ctx.fillRect(lay.bx, lay.by, lay.bw, lay.bh);
+  ctx.strokeStyle = "#4a5ac8"; ctx.lineWidth = 2.5;
+  ctx.strokeRect(lay.bx, lay.by, lay.bw, lay.bh);
+  // roof + sign
+  ctx.fillStyle = "#232a63";
+  ctx.fillRect(lay.bx - 8, lay.by - 16, lay.bw + 16, 16);
+  ctx.fillStyle = "#ff8c3c"; ctx.font = "bold 17px 'Segoe UI',system-ui,sans-serif";
+  ctx.textAlign = "center";
+  ctx.fillText("★ NEON TOWER ★", WW / 2, lay.by - 22);
+  // floor lines
+  ctx.strokeStyle = "rgba(106,124,255,0.18)"; ctx.lineWidth = 1.5;
+  for (var row = 1; row < lay.rows; row++) {
+    ctx.beginPath();
+    ctx.moveTo(lay.bx, lay.by + lay.cellH * row);
+    ctx.lineTo(lay.bx + lay.bw, lay.by + lay.cellH * row);
+    ctx.stroke();
+  }
+  // windows
+  for (var c = 0; c < lay.cols; c++) {
+    for (var r2 = 0; r2 < lay.rows; r2++) {
+      var w = L.windowRect(WW, c, r2);
+      var f = fireAt(c, r2);
+      var isCharred = !!charred[fireKey(c, r2)];
+      var lit = ((c * 7 + r2 * 13) % 5) < 2;
+      if (isCharred) ctx.fillStyle = "#0a0a14";
+      else if (f) ctx.fillStyle = f.golden ? "#5c3d00" : "#4a1408";
+      else ctx.fillStyle = lit ? "rgba(255,217,77,0.34)" : "rgba(88,110,220,0.22)";
+      ctx.fillRect(w.x, w.y, w.w, w.h);
+      ctx.strokeStyle = isCharred ? "#2a2a38" : "rgba(150,170,255,0.55)";
+      ctx.lineWidth = 2;
+      ctx.strokeRect(w.x, w.y, w.w, w.h);
+      // cross frame
+      ctx.strokeStyle = "rgba(10,12,34,0.5)"; ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(w.cx, w.y); ctx.lineTo(w.cx, w.y + w.h);
+      ctx.moveTo(w.x, w.cy); ctx.lineTo(w.x + w.w, w.cy);
+      ctx.stroke();
+      if (isCharred) {
+        ctx.strokeStyle = "rgba(255,85,102,0.7)"; ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(w.x + 6, w.y + 6); ctx.lineTo(w.x + w.w - 6, w.y + w.h - 6);
+        ctx.moveTo(w.x + w.w - 6, w.y + 6); ctx.lineTo(w.x + 6, w.y + w.h - 6);
+        ctx.stroke();
+      }
+    }
+  }
+  ctx.restore();
+}
+function drawFlame(x, y, hgt, col, ph) {
+  var sway = Math.sin(pulse * 11 + ph) * hgt * 0.14;
+  ctx.save();
+  ctx.fillStyle = col;
+  ctx.beginPath();
+  ctx.moveTo(x - hgt * 0.34, y);
+  ctx.quadraticCurveTo(x - hgt * 0.4, y - hgt * 0.55, x + sway, y - hgt);
+  ctx.quadraticCurveTo(x + hgt * 0.4, y - hgt * 0.55, x + hgt * 0.34, y);
+  ctx.closePath(); ctx.fill();
+  ctx.restore();
+}
+function drawFires() {
+  for (var i = 0; i < fires.length; i++) {
+    var f = fires[i];
+    var w = L.windowRect(WW, f.col, f.row);
+    var u = L.urgency(f.age, f.burnTime);
+    var size = 0.45 + 0.55 * u;                 // flames grow as it burns
+    var base = w.y + w.h - 3;
+    ctx.save();
+    var gg = ctx.createRadialGradient(w.cx, w.cy, 4, w.cx, w.cy, w.w * 1.15);
+    gg.addColorStop(0, f.golden ? "rgba(255,217,77,0.55)" : "rgba(255,122,60,0.5)");
+    gg.addColorStop(1, "rgba(255,122,60,0)");
+    ctx.fillStyle = gg;
+    ctx.beginPath(); ctx.arc(w.cx, w.cy, w.w * 1.15, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+    var fh = w.h * 1.02 * size;
+    drawFlame(w.cx - w.w * 0.24, base, fh * 0.82, f.golden ? "#ffb52e" : "#ff5a2e", f.ph);
+    drawFlame(w.cx + w.w * 0.24, base, fh * 0.9, f.golden ? "#ffd94d" : "#ff7a3c", f.ph + 2.1);
+    drawFlame(w.cx, base, fh, f.golden ? "#ffe98a" : "#ffa53c", f.ph + 4.2);
+    drawFlame(w.cx, base, fh * 0.55, "#fff4c8", f.ph + 1.3);
+    if (f.golden) {
+      ctx.save();
+      ctx.fillStyle = "#fff4c8"; ctx.font = "bold 16px 'Segoe UI',system-ui,sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText("★", w.cx, w.y + 16);
+      ctx.restore();
+    }
+    // burn-out warning bar above the window (playing only)
+    if (S.screen !== "playing") continue;
+    ctx.save();
+    var bw2 = w.w, bx2 = w.cx - bw2 / 2, by2 = w.y - 11;
+    ctx.fillStyle = "rgba(5,6,15,0.75)";
+    ctx.fillRect(bx2 - 1, by2 - 1, bw2 + 2, 7);
+    ctx.fillStyle = u > 0.75 ? (Math.sin(pulse * 12) > 0 ? "#ff3344" : "#ff8896") : (u > 0.45 ? "#ff8c3c" : "#ffd94d");
+    ctx.fillRect(bx2, by2, bw2 * (1 - u), 5);
+    ctx.restore();
+  }
+}
+function drawSmoke() {
+  ctx.save();
+  for (var i = 0; i < smokes.length; i++) {
+    var sm = smokes[i];
+    var a = 0.34 * (1 - sm.t / 1.9);
+    ctx.fillStyle = sm.steam ? "rgba(210,240,255," + a.toFixed(3) + ")" : "rgba(70,72,96," + a.toFixed(3) + ")";
+    ctx.beginPath(); ctx.arc(sm.x, sm.y, sm.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+}
+function drawStreet() {
+  ctx.save();
+  ctx.fillStyle = "#141836";
+  ctx.fillRect(0, L.GROUND_Y, WW, L.H - L.GROUND_Y);
+  ctx.fillStyle = "#35e0ff";
+  ctx.fillRect(0, L.GROUND_Y, WW, 2.5);
+  ctx.fillStyle = "rgba(255,217,77,0.75)";
+  for (var x = 14; x < WW; x += 56) ctx.fillRect(x, L.GROUND_Y + 26, 30, 4);
+  // hydrant
+  var hx = 30;
+  ctx.fillStyle = "#ff5566";
+  ctx.fillRect(hx - 7, L.GROUND_Y - 26, 14, 26);
+  ctx.beginPath(); ctx.arc(hx, L.GROUND_Y - 26, 8, Math.PI, 0); ctx.fill();
+  ctx.fillStyle = "#ffd94d";
+  ctx.beginPath(); ctx.arc(hx, L.GROUND_Y - 34, 4, 0, Math.PI * 2); ctx.fill();
+  ctx.fillRect(hx - 12, L.GROUND_Y - 18, 24, 5);
+  ctx.restore();
+}
+function drawTruck() {
+  var x = truck.x, gy = L.GROUND_Y;
+  ctx.save();
+  // hose curve from hydrant side to the nozzle
+  ctx.strokeStyle = "rgba(255,217,77,0.65)"; ctx.lineWidth = 4; ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.moveTo(38, gy - 12);
+  ctx.quadraticCurveTo((38 + x) / 2, gy + 16, x - 44, gy - 14);
+  ctx.stroke();
+  // body
+  var bg = ctx.createLinearGradient(x, gy - 58, x, gy - 8);
+  bg.addColorStop(0, "#ff6b4a"); bg.addColorStop(1, "#c81e3a");
+  ctx.fillStyle = bg;
+  ctx.beginPath();
+  if (ctx.roundRect) ctx.roundRect(x - 58, gy - 54, 116, 42, 9); else ctx.rect(x - 58, gy - 54, 116, 42);
+  ctx.fill();
+  ctx.strokeStyle = "#ffd94d"; ctx.lineWidth = 2.2; ctx.stroke();
+  // cab
+  ctx.fillStyle = "#e02b45";
+  ctx.beginPath();
+  if (ctx.roundRect) ctx.roundRect(x + 22, gy - 76, 42, 34, 8); else ctx.rect(x + 22, gy - 76, 42, 34);
+  ctx.fill(); ctx.stroke();
+  ctx.fillStyle = "rgba(160,230,255,0.9)";
+  ctx.fillRect(x + 30, gy - 70, 26, 18);
+  // stripe + ladder
+  ctx.fillStyle = "#fff4c8";
+  ctx.fillRect(x - 58, gy - 34, 116, 7);
+  ctx.strokeStyle = "#dfe9ff"; ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(x - 52, gy - 62); ctx.lineTo(x + 16, gy - 62);
+  ctx.moveTo(x - 52, gy - 54); ctx.lineTo(x + 16, gy - 54);
+  ctx.stroke();
+  ctx.lineWidth = 2.2;
+  for (var lx = -46; lx <= 14; lx += 10) {
+    ctx.beginPath(); ctx.moveTo(x + lx, gy - 62); ctx.lineTo(x + lx, gy - 54); ctx.stroke();
+  }
+  // beacon
+  var beaconOn = Math.sin(pulse * 9) > 0;
+  var bg2 = ctx.createRadialGradient(x + 43, gy - 82, 2, x + 43, gy - 82, 26);
+  bg2.addColorStop(0, beaconOn ? "rgba(255,51,68,0.85)" : "rgba(53,224,255,0.85)");
+  bg2.addColorStop(1, "rgba(255,51,68,0)");
+  ctx.fillStyle = bg2;
+  ctx.beginPath(); ctx.arc(x + 43, gy - 82, 26, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = beaconOn ? "#ff3344" : "#35e0ff";
+  ctx.beginPath(); ctx.arc(x + 43, gy - 82, 6, 0, Math.PI * 2); ctx.fill();
+  // nozzle on a riser at truck centre
+  ctx.strokeStyle = "#dfe9ff"; ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.moveTo(x, gy - 54); ctx.lineTo(x, L.NOZZLE_Y + 4); ctx.stroke();
+  ctx.fillStyle = "#ffd94d";
+  ctx.beginPath();
+  ctx.moveTo(x - 7, L.NOZZLE_Y + 6); ctx.lineTo(x + 7, L.NOZZLE_Y + 6); ctx.lineTo(x, L.NOZZLE_Y - 8);
+  ctx.closePath(); ctx.fill();
+  // wheels
+  var wheels = [x - 36, x + 36];
+  for (var wi = 0; wi < 2; wi++) {
+    ctx.fillStyle = "#10122a";
+    ctx.beginPath(); ctx.arc(wheels[wi], gy - 8, 13, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = "#dfe9ff"; ctx.lineWidth = 2.4; ctx.stroke();
+    ctx.strokeStyle = "#8fa2e8"; ctx.lineWidth = 2;
+    for (var sp = 0; sp < 3; sp++) {
+      var a = truck.wheel + sp * Math.PI / 3;
+      ctx.beginPath();
+      ctx.moveTo(wheels[wi] - Math.cos(a) * 9, gy - 8 - Math.sin(a) * 9);
+      ctx.lineTo(wheels[wi] + Math.cos(a) * 9, gy - 8 + Math.sin(a) * 9);
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+function drawDrops() {
+  ctx.save();
+  ctx.strokeStyle = "rgba(127,231,255,0.85)"; ctx.lineWidth = 2.6; ctx.lineCap = "round";
+  ctx.beginPath();
+  for (var i = 0; i < drops.length; i++) {
+    var d = drops[i];
+    ctx.moveTo(d.x, d.y);
+    ctx.lineTo(d.x - d.vx * 0.022, d.y - d.vy * 0.022);
+  }
+  ctx.stroke();
+  ctx.fillStyle = "rgba(220,248,255,0.9)";
+  for (var j = 0; j < drops.length; j += 3) {
+    ctx.beginPath(); ctx.arc(drops[j].x, drops[j].y, 2.1, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+}
+function drawParts() {
+  ctx.save();
+  for (var i = 0; i < parts.length; i++) {
+    var p = parts[i];
+    ctx.globalAlpha = 1 - p.t / 0.75;
+    ctx.fillStyle = p.col;
+    ctx.beginPath(); ctx.arc(p.x, p.y, Math.max(0.5, 4.5 - p.t * 4), 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+}
+function drawTank() {
+  if (S.screen !== "playing") return;
+  ctx.save();
+  var w = Math.min(WW - 120, 320), x = WW / 2 - w / 2, y = 786;
+  ctx.fillStyle = "rgba(5,6,15,0.75)";
+  ctx.fillRect(x - 2, y - 2, w + 4, 13);
+  ctx.fillStyle = pumpLocked ? "#ff3344" : (tank < 30 ? "#ffd94d" : "#35e0ff");
+  ctx.fillRect(x, y, w * (tank / L.TANK_MAX), 9);
+  ctx.fillStyle = "#ffffff"; ctx.font = "bold 11px 'Segoe UI',system-ui,sans-serif";
+  ctx.textAlign = "center";
+  ctx.fillText(pumpLocked ? "PUMP LOCKED — REFILLING" : "WATER", WW / 2, y - 5);
+  ctx.restore();
+}
+function drawHUD() {
+  ctx.save();
+  ctx.fillStyle = "rgba(5,6,15,0.78)";
+  ctx.fillRect(0, 0, WW, L.HUD_H);
+  ctx.fillStyle = "#ff8c3c";
+  ctx.fillRect(0, L.HUD_H - 2, WW, 2);
+  ctx.textBaseline = "alphabetic";
+  ctx.fillStyle = "#ffffff"; ctx.font = "bold 26px 'Segoe UI',system-ui,sans-serif";
+  ctx.textAlign = "left"; ctx.fillText("SCORE " + S.score, 14, 34);
+  ctx.textAlign = "center";
+  ctx.fillStyle = S.combo > 1 ? "#ffd94d" : "#ff8c3c";
+  ctx.fillText("x" + S.combo, WW / 2, 34);
+  ctx.textAlign = "right";
+  ctx.fillStyle = S.timeLeft <= 10 ? "#ff5566" : "#ffffff";
+  ctx.fillText(Math.ceil(S.timeLeft) + "s", WW - 14, 34);
+  ctx.textAlign = "left"; ctx.font = "22px 'Segoe UI',system-ui,sans-serif";
+  var hearts = "";
+  for (var i = 0; i < L.MAX_HEARTS; i++) hearts += i < S.hearts ? "❤" : "♡";
+  ctx.fillStyle = "#ff5566"; ctx.fillText(hearts, 14, 64);
+  ctx.textAlign = "center"; ctx.fillStyle = "#7fe7ff"; ctx.font = "bold 16px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("DOUSED " + S.doused, WW / 2, 64);
+  ctx.textAlign = "right"; ctx.fillStyle = "#ff8c3c"; ctx.font = "15px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("BEST " + S.best, WW - 14, 64);
+  ctx.restore();
+}
+function drawHint() {
+  if (S.screen !== "playing" || elapsed > 9) return;
+  ctx.save();
+  ctx.globalAlpha = elapsed > 7.5 ? (9 - elapsed) / 1.5 : 1;
+  ctx.fillStyle = "rgba(5,6,15,0.74)";
+  var w = Math.min(WW - 24, 460);
+  ctx.beginPath();
+  if (ctx.roundRect) ctx.roundRect(WW / 2 - w / 2, 648, w, 42, 12); else ctx.rect(WW / 2 - w / 2, 648, w, 42);
+  ctx.fill();
+  ctx.fillStyle = "#ffffff"; ctx.font = "bold 15px 'Segoe UI',system-ui,sans-serif";
+  ctx.textAlign = "center";
+  ctx.fillText("HOLD to spray · slide to aim · touch high = pressure", WW / 2, 675);
+  ctx.restore();
+}
+function drawTitle() {
+  ctx.save();
+  ctx.fillStyle = "rgba(5,6,15,0.40)";
+  ctx.fillRect(0, 0, WW, L.H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#ff8c3c"; ctx.font = "bold 47px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("NEON FIREFIGHTER", WW / 2, 52);
+  ctx.fillStyle = "#7fe7ff"; ctx.font = "bold 19px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("60 seconds dousing the burning tower", WW / 2, 82);
+  ctx.fillStyle = "#ffd94d"; ctx.font = "bold 26px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("TAP TO START", WW / 2, 662);
+  ctx.fillStyle = "rgba(5,6,15,0.78)";
+  ctx.fillRect(0, 740, WW, 60);
+  ctx.fillStyle = "#ffffff"; ctx.font = "17px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("HOLD to spray · slide to aim the hose", WW / 2, 762);
+  ctx.fillText("Touch higher for more pressure: 100 x combo · golden 5x", WW / 2, 786);
+  if (S.best > 0) {
+    ctx.fillStyle = "#ff8c3c"; ctx.font = "18px 'Segoe UI',system-ui,sans-serif";
+    ctx.textAlign = "left"; ctx.fillText("BEST " + S.best, 16, 40);
+  }
+  ctx.restore();
+}
+function drawOver() {
+  ctx.save();
+  ctx.fillStyle = "rgba(5,6,15,0.84)";
+  ctx.fillRect(0, 0, WW, L.H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#ff8c3c"; ctx.font = "bold 42px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText(S.hearts <= 0 ? "TOWER LOST!" : "TIME'S UP", WW / 2, 280);
+  ctx.fillStyle = "#ffffff"; ctx.font = "bold 34px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("SCORE " + S.score, WW / 2, 350);
+  ctx.fillStyle = "#7fe7ff"; ctx.font = "20px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("BEST " + S.best + "  ·  DOUSED " + S.doused + "  ·  BURNED " + S.burnedOut, WW / 2, 392);
+  ctx.fillStyle = "#ffd94d"; ctx.font = "20px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("GOLDEN FIRES " + S.goldenDoused, WW / 2, 424);
+  if (S.flawless) {
+    ctx.fillStyle = "#ffd94d"; ctx.font = "bold 22px 'Segoe UI',system-ui,sans-serif";
+    ctx.fillText("FLAWLESS +500 — every window saved!", WW / 2, 464);
+  }
+  ctx.fillStyle = "#ffd94d"; ctx.font = "bold 26px 'Segoe UI',system-ui,sans-serif";
+  ctx.fillText("TAP TO FIGHT AGAIN", WW / 2, 540);
+  ctx.restore();
+}
+function drawFloats() {
+  ctx.save();
+  ctx.textAlign = "center"; ctx.font = "bold 23px 'Segoe UI',system-ui,sans-serif";
+  for (var i = 0; i < floats.length; i++) {
+    var f = floats[i];
+    ctx.globalAlpha = 1 - f.t / 1.1;
+    ctx.fillStyle = f.col;
+    ctx.fillText(f.txt, f.x, f.y);
+  }
+  ctx.restore();
+}
+function draw() {
+  ctx.setTransform(dpr * scale, 0, 0, dpr * scale, dpr * ox, dpr * oy);
+  if (shake > 0) ctx.translate(rand(-shake, shake), rand(-shake, shake));
+  ctx.save();
+  ctx.beginPath(); ctx.rect(0, 0, WW, L.H); ctx.clip();
+  drawBackground();
+  drawBuilding();
+  drawFires();
+  drawSmoke();
+  drawStreet();
+  drawTruck();
+  drawDrops();
+  drawParts();
+  drawFloats();
+  drawHint();
+  drawTank();
+  if (S.screen === "playing" || S.screen === "over") drawHUD();
+  if (S.screen === "title") drawTitle();
+  if (S.screen === "over") drawOver();
+  if (flash > 0) {
+    ctx.fillStyle = "rgba(255,60,80," + (flash * 0.4).toFixed(3) + ")";
+    ctx.fillRect(0, 0, WW, L.H);
+  }
+  ctx.restore();
+}
+
+// ---- input ----
+function toWorld(cx, cy) {
+  var r = canvas.getBoundingClientRect();
+  return { x: (cx - r.left - ox) / scale, y: (cy - r.top - oy) / scale };
+}
+var dragging = false;
+function onDown(cx, cy) {
+  var w = toWorld(cx, cy);
+  if (S.screen === "title" || S.screen === "over") { startGame(); return; }
+  dragging = true;
+  truck.tx = L.clamp(w.x, 60, WW - 60);
+  aimY = L.clamp(w.y, 100, L.NOZZLE_Y);
+  wantSpray = true;
+}
+function onMove(cx, cy) {
+  if (!dragging || S.screen !== "playing") return;
+  var w = toWorld(cx, cy);
+  truck.tx = L.clamp(w.x, 60, WW - 60);
+  aimY = L.clamp(w.y, 100, L.NOZZLE_Y);
+}
+canvas.addEventListener("pointerdown", function (e) { e.preventDefault(); onDown(e.clientX, e.clientY); });
+canvas.addEventListener("pointermove", function (e) { e.preventDefault(); onMove(e.clientX, e.clientY); });
+window.addEventListener("pointerup", function () { dragging = false; if (!auto) wantSpray = false; });
+window.addEventListener("keydown", function (e) {
+  if (e.key === "ArrowLeft" || e.key === "a" || e.key === "A") { e.preventDefault(); keys.left = true; }
+  if (e.key === "ArrowRight" || e.key === "d" || e.key === "D") { e.preventDefault(); keys.right = true; }
+  if (e.key === "ArrowUp" || e.key === "w" || e.key === "W") { e.preventDefault(); aimY = L.clamp(aimY - 26, 100, L.NOZZLE_Y); }
+  if (e.key === "ArrowDown" || e.key === "s" || e.key === "S") { e.preventDefault(); aimY = L.clamp(aimY + 26, 100, L.NOZZLE_Y); }
+  if (e.key === " ") {
+    e.preventDefault();
+    if (S.screen !== "playing") startGame(); else keys.spray = true;
+  }
+  if (e.key === "Enter" && S.screen !== "playing") startGame();
+  if (e.key === "m" || e.key === "M") {
+    muted = !muted;
+    try { localStorage.setItem("neon_firefighter_mute", muted ? "1" : "0"); } catch (err) {}
+  }
+});
+window.addEventListener("keyup", function (e) {
+  if (e.key === "ArrowLeft" || e.key === "a" || e.key === "A") keys.left = false;
+  if (e.key === "ArrowRight" || e.key === "d" || e.key === "D") keys.right = false;
+  if (e.key === " ") keys.spray = false;
+});
+
+// ---- debug hooks for automated checks ----
+var debugHooks = {
+  state: function () {
+    return { screen: S.screen, score: S.score, best: S.best, combo: S.combo,
+      chain: S.chain, doused: S.doused, goldenDoused: S.goldenDoused,
+      burnedOut: S.burnedOut, hearts: S.hearts, timeLeft: S.timeLeft,
+      elapsed: Math.round(elapsed * 10) / 10,
+      truck: { x: Math.round(truck.x), tx: Math.round(truck.tx) },
+      aimY: Math.round(aimY), spraying: spraying, wantSpray: wantSpray,
+      tank: Math.round(tank), pumpLocked: pumpLocked, dropCount: drops.length,
+      fires: fires.map(function (f) {
+        var r = L.windowRect(WW, f.col, f.row);
+        return { id: f.id, col: f.col, row: f.row, golden: f.golden,
+          hp: Math.round(f.hp * 100) / 100, age: Math.round(f.age * 10) / 10,
+          cx: Math.round(r.cx), cy: Math.round(r.cy) };
+      }),
+      fireCount: fires.length, worldW: WW };
+  },
+  start: function () { startGame(); return this.state(); },
+  aimAt: function (x, y) { truck.tx = L.clamp(x, 60, WW - 60); aimY = y; return this.state(); },
+  placeTruck: function (x) { truck.x = x; truck.tx = x; return this.state(); },
+  setSpray: function (b) { wantSpray = !!b; dragging = !!b; return this.state(); },
+  spawnFire: function (col, row, golden) {
+    var f = spawnFire(col, row, golden);
+    return f ? { id: f.id, col: f.col, row: f.row, golden: f.golden } : null;
+  },
+  clearFires: function () { fires = []; spawnT = 999; return this.state(); },
+  setChain: function (n) { S.chain = n; S.combo = L.comboForChain(n); },
+  setAuto: function (b) { auto = !!b; if (auto && S.screen === "title") startGame(); },
+  // deterministic douse: one weak fire right above the truck, spray held
+  debugDouse: function (golden) {
+    fires = []; spawnT = 999;
+    var lay = L.layout(WW);
+    var col = Math.floor(lay.cols / 2), row = 3;
+    var f = spawnFire(col, row, !!golden);
+    f.hp = 0.06;
+    var r = L.windowRect(WW, col, row);
+    truck.x = r.cx; truck.tx = r.cx; aimY = r.cy;
+    tank = L.TANK_MAX; pumpLocked = false;
+    wantSpray = true; dragging = true;
+    return { id: f.id, golden: f.golden, cx: r.cx, cy: r.cy };
+  },
+  // deterministic burnout: a fire one breath from burning out
+  debugBurnout: function () {
+    fires = []; spawnT = 999;
+    var f = spawnFire(0, 0, false);
+    f.age = f.burnTime - 0.05;
+    wantSpray = false; dragging = false;
+    return { id: f.id };
+  },
+  // deterministic pump lock: nearly dry tank, spray held
+  debugPumpLock: function () {
+    tank = 0.4; pumpLocked = false;
+    wantSpray = true; dragging = true;
+    return this.state();
+  }
+};
+window.__game = debugHooks;
+window.__firefighterDebug = debugHooks;
+
+// ---- main loop ----
+var last = 0;
+function frame(ts) {
+  var dt = Math.min(0.05, (ts - last) / 1000 || 0.016);
+  last = ts;
+  update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+// decorative title fires + truck
+truck.x = WW / 2; truck.tx = WW / 2;
+spawnFire(0, 1, false); spawnFire(2, 0, true); spawnFire(3, 2, false); spawnFire(1, 3, false);
+if (window.location.search.indexOf("auto=1") !== -1) {
+  auto = true;
+  startGame();
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
