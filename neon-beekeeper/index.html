@@ -1,0 +1,739 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Neon Beekeeper — Day 83</title>
+<meta name="description" content="Neon Beekeeper — 60 seconds guiding a glowing bee swarm! Drag the queen to flowers to gather nectar, haul it back to the hive for 100 x combo. Golden flowers pay 5x — dodge the wasp!">
+<script data-goatcounter="https://raymartin.goatcounter.com/count" async src="//gc.zgo.at/count.js"></script>
+<style>
+html,body{overflow:hidden;position:fixed;width:100%;overscroll-behavior:none}
+html,body{height:100%;margin:0;padding:0;background:#070914;touch-action:none;-webkit-user-select:none;user-select:none;font-family:'Segoe UI',system-ui,sans-serif}
+#c{position:fixed;inset:0;display:block;touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+/* Neon Beekeeper — Day 83. A 60-second bee-swarm herding game.
+   DRAG to fly the queen bee — the whole swarm follows her. Hover
+   over glowing flowers to gather nectar (carry up to 3 drops),
+   then haul it back to the hive: each drop pays 100 x combo,
+   chain 4 banked drops to raise the combo x1->x5. Every 6th
+   flower is GOLDEN and its nectar pays 5x. A wasp hunts the
+   queen — a sting costs a heart, spills your nectar and resets
+   the combo (3 hearts). Flowers wilt, so don't dawdle.
+   Flawless (no stings) +500. Best score saved.
+   Arrows / WASD fly, M mutes. */
+if (typeof document !== "undefined") {
+  document.addEventListener("touchmove", function (e) { e.preventDefault(); }, { passive: false });
+}
+
+//LOGIC-START
+var BeekeeperLogic = (function () {
+  var W = 480, H = 800;
+  var GAME_TIME = 60, MAX_HEARTS = 3;
+  var HUD_H = 76;
+  var DROP_POINTS = 100;
+  var GOLD_EVERY = 6;
+  var FLAWLESS_BONUS = 500;
+  var CAPACITY = 3;
+  var QUEEN_SPEED = 560;
+  var COLLECT_R = 78, HIVE_R = 86, STING_R = 42;
+  var COLLECT_TIME = 0.65;
+  var FLOWER_LIFE = 16;
+  var SWARM_SIZE = 14;
+
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  function computeWorld(vw) {
+    var w = Math.round(vw * 0.92);
+    if (w < 480) w = 480;
+    if (w > 1120) w = 1120;
+    return { w: w, h: 800 };
+  }
+  function makeState() {
+    return { screen: "title", score: 0, best: 0, combo: 1, chain: 0,
+      banked: 0, goldenBanked: 0, gathered: 0, stings: 0,
+      hearts: MAX_HEARTS, timeLeft: GAME_TIME, flawless: false };
+  }
+  function comboForChain(chain) {
+    var c = 1 + Math.floor(chain / 4);
+    return c > 5 ? 5 : c;
+  }
+  function scorePoints(base, combo, golden) {
+    return base * combo * (golden ? 5 : 1);
+  }
+  function isGoldenFlower(n) { return n > 0 && n % GOLD_EVERY === 0; }
+  function flowersWantedAt(t, ww) {
+    var base = ww < 680 ? 5 : (ww < 950 ? 7 : 9);
+    return t < 20 ? base : base + 1;
+  }
+  function waspSpeedAt(t) { return 150 + 110 * (clamp(t, 0, GAME_TIME) / GAME_TIME); }
+  function waspIntervalAt(t) { return 10 - 3.5 * (clamp(t, 0, GAME_TIME) / GAME_TIME); }
+  function flowerLifeAt(t, golden) {
+    var base = FLOWER_LIFE - 4 * (clamp(t, 0, GAME_TIME) / GAME_TIME);
+    return golden ? base * 0.8 : base;
+  }
+  function hivePos(ww) { return { x: 84, y: 196 }; }
+  function dist(ax, ay, bx, by) {
+    var dx = ax - bx, dy = ay - by;
+    return Math.sqrt(dx * dx + dy * dy);
+  }
+  function inRadius(ax, ay, bx, by, r) { return dist(ax, ay, bx, by) <= r; }
+  // move (x,y) toward (tx,ty) at speed for dt; never overshoots
+  function stepToward(x, y, tx, ty, speed, dt) {
+    var d = dist(x, y, tx, ty);
+    if (d === 0) return { x: x, y: y, arrived: true };
+    var step = speed * dt;
+    if (step >= d) return { x: tx, y: ty, arrived: true };
+    return { x: x + (tx - x) / d * step, y: y + (ty - y) / d * step, arrived: false };
+  }
+  function clampToField(x, y, ww) {
+    return { x: clamp(x, 30, ww - 30), y: clamp(y, HUD_H + 34, H - 40) };
+  }
+  // deposit a carried load: returns points + new chain/combo.
+  // Each drop is scored at the combo current when it banks, then
+  // the chain advances (so a full golden load can climb mid-deposit).
+  function depositLoad(load, chain) {
+    var points = 0, golden = 0;
+    for (var i = 0; i < load.length; i++) {
+      points += scorePoints(DROP_POINTS, comboForChain(chain), !!load[i]);
+      if (load[i]) golden++;
+      chain++;
+    }
+    return { points: points, chain: chain, combo: comboForChain(chain), golden: golden };
+  }
+  return { W: W, H: H, GAME_TIME: GAME_TIME, MAX_HEARTS: MAX_HEARTS,
+    HUD_H: HUD_H, DROP_POINTS: DROP_POINTS, GOLD_EVERY: GOLD_EVERY,
+    FLAWLESS_BONUS: FLAWLESS_BONUS, CAPACITY: CAPACITY,
+    QUEEN_SPEED: QUEEN_SPEED, COLLECT_R: COLLECT_R, HIVE_R: HIVE_R,
+    STING_R: STING_R, COLLECT_TIME: COLLECT_TIME, FLOWER_LIFE: FLOWER_LIFE,
+    SWARM_SIZE: SWARM_SIZE,
+    clamp: clamp, computeWorld: computeWorld, makeState: makeState,
+    comboForChain: comboForChain, scorePoints: scorePoints,
+    isGoldenFlower: isGoldenFlower, flowersWantedAt: flowersWantedAt,
+    waspSpeedAt: waspSpeedAt, waspIntervalAt: waspIntervalAt,
+    flowerLifeAt: flowerLifeAt, hivePos: hivePos, dist: dist,
+    inRadius: inRadius, stepToward: stepToward, clampToField: clampToField,
+    depositLoad: depositLoad };
+})();
+if (typeof window !== "undefined") window.BeekeeperLogic = BeekeeperLogic;
+//LOGIC-END
+
+(function () {
+  if (typeof document === "undefined") return;
+  var L = BeekeeperLogic;
+  var canvas = document.getElementById("c");
+  var ctx = canvas.getContext("2d");
+  var VW = 0, VH = 0, DPR = 1;
+  var world = { w: 480, h: 800 };
+  var scale = 1, offX = 0, offY = 0;
+
+  function resize() {
+    VW = window.innerWidth; VH = window.innerHeight;
+    DPR = Math.min(window.devicePixelRatio || 1, 3);
+    canvas.width = Math.round(VW * DPR);
+    canvas.height = Math.round(VH * DPR);
+    canvas.style.width = VW + "px";
+    canvas.style.height = VH + "px";
+    world = L.computeWorld(VW);
+    scale = Math.min(VW / world.w, VH / world.h);
+    offX = (VW - world.w * scale) / 2;
+    offY = (VH - world.h * scale) / 2;
+  }
+  window.addEventListener("resize", resize);
+  window.addEventListener("orientationchange", resize);
+  resize();
+
+  var AUTO = /[?&]auto=1/.test(location.search);
+  var S = L.makeState();
+  try { S.best = parseInt(localStorage.getItem("neon_beekeeper_best") || "0", 10) || 0; } catch (e) {}
+
+  var queen = { x: 240, y: 430, tx: 240, ty: 430, vx: 0, vy: 0, angle: 0 };
+  var swarm = [];
+  for (var i = 0; i < L.SWARM_SIZE; i++) {
+    swarm.push({ x: queen.x, y: queen.y, phase: Math.random() * Math.PI * 2,
+      rad: 26 + Math.random() * 44, speed: 1.6 + Math.random() * 1.8 });
+  }
+  var flowers = [], floats = [], particles = [];
+  var load = []; // booleans: true = golden drop
+  var flowerSeq = 0, elapsed = 0, invuln = 0, shake = 0, flashT = 0;
+  var wasp = null, waspTimer = 6;
+  var pointer = { down: false, x: 240, y: 430 };
+  var keys = {};
+  var muted = false, audio = null;
+  var stars = [];
+  for (var si = 0; si < 90; si++) stars.push({ x: Math.random(), y: Math.random() * 0.55, r: Math.random() * 1.6 + 0.4, tw: Math.random() * 6.28 });
+
+  function beep(freq, dur, type, vol, slide) {
+    if (muted) return;
+    try {
+      if (!audio) audio = new (window.AudioContext || window.webkitAudioContext)();
+      if (audio.state === "suspended") audio.resume();
+      var o = audio.createOscillator(), g = audio.createGain();
+      o.type = type || "sine"; o.frequency.value = freq;
+      if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(40, freq + slide), audio.currentTime + dur);
+      g.gain.setValueAtTime(vol || 0.12, audio.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + dur);
+      o.connect(g); g.connect(audio.destination);
+      o.start(); o.stop(audio.currentTime + dur);
+    } catch (e) {}
+  }
+  function buzz() { if (navigator.vibrate) try { navigator.vibrate(30); } catch (e) {} }
+
+  var PETALS = ["#ff8cd1", "#6cf0ff", "#b18cff", "#7dffb2", "#ff9d6c"];
+  function spawnFlower(atX, atY, forceGolden) {
+    flowerSeq++;
+    var golden = forceGolden !== undefined ? forceGolden : L.isGoldenFlower(flowerSeq);
+    var hive = L.hivePos(world.w);
+    var x = atX, y = atY, tries = 0;
+    if (x === undefined) {
+      do {
+        x = 56 + Math.random() * (world.w - 112);
+        y = 250 + Math.random() * 460;
+        tries++;
+      } while (tries < 20 && L.dist(x, y, hive.x, hive.y) < 190);
+    }
+    flowers.push({ x: x, y: y, golden: golden, color: golden ? "#ffd94d" : PETALS[flowerSeq % PETALS.length],
+      age: 0, life: L.flowerLifeAt(elapsed, golden), progress: 0, sway: Math.random() * 6.28, id: flowerSeq });
+    return flowers[flowers.length - 1];
+  }
+  function addFloat(x, y, text, color, big) {
+    floats.push({ x: x, y: y, text: text, color: color, age: 0, big: !!big });
+  }
+  function burst(x, y, color, n) {
+    for (var i = 0; i < n; i++) {
+      var a = Math.random() * Math.PI * 2, sp = 40 + Math.random() * 150;
+      particles.push({ x: x, y: y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 40, age: 0, life: 0.5 + Math.random() * 0.5, color: color, r: 2 + Math.random() * 3 });
+    }
+  }
+
+  function startGame() {
+    var best = S.best;
+    S = L.makeState(); S.best = best; S.screen = "playing";
+    flowers = []; floats = []; particles = []; load = [];
+    flowerSeq = 0; elapsed = 0; invuln = 0; shake = 0;
+    wasp = null; waspTimer = 6;
+    queen.x = world.w / 2; queen.y = 440; queen.tx = queen.x; queen.ty = queen.y;
+    for (var i = 0; i < swarm.length; i++) { swarm[i].x = queen.x; swarm[i].y = queen.y; }
+    var want = L.flowersWantedAt(0, world.w);
+    for (var f = 0; f < want; f++) spawnFlower();
+    beep(660, 0.12, "triangle", 0.12, 220);
+  }
+  function endGame() {
+    S.screen = "over";
+    if (S.hearts === L.MAX_HEARTS && S.banked > 0) {
+      S.flawless = true; S.score += L.FLAWLESS_BONUS;
+    }
+    if (S.score > S.best) {
+      S.best = S.score;
+      try { localStorage.setItem("neon_beekeeper_best", String(S.best)); } catch (e) {}
+    }
+    beep(523, 0.16, "triangle", 0.14); setTimeout(function () { beep(784, 0.22, "triangle", 0.14); }, 140);
+  }
+
+  function collectFlower(fl) {
+    load.push(fl.golden);
+    S.gathered++;
+    burst(fl.x, fl.y, fl.golden ? "#ffd94d" : "#fff3a6", fl.golden ? 22 : 12);
+    addFloat(fl.x, fl.y - 34, fl.golden ? "GOLDEN NECTAR!" : "NECTAR " + load.length + "/" + L.CAPACITY,
+      fl.golden ? "#ffd94d" : "#ffe98a", fl.golden);
+    beep(fl.golden ? 1180 : 880, 0.12, "sine", 0.13, 260);
+    if (load.length >= L.CAPACITY) addFloat(queen.x, queen.y - 56, "FULL — BACK TO THE HIVE!", "#7dffb2", true);
+  }
+  function deposit() {
+    if (!load.length) return 0;
+    var hive = L.hivePos(world.w);
+    var res = L.depositLoad(load, S.chain);
+    S.score += res.points;
+    S.banked += load.length;
+    S.goldenBanked += res.golden;
+    S.chain = res.chain; S.combo = res.combo;
+    load = [];
+    burst(hive.x, hive.y, "#ffd94d", 26);
+    addFloat(hive.x + 30, hive.y - 58, "+" + res.points, "#ffd94d", true);
+    if (S.combo > 1) addFloat(hive.x + 30, hive.y - 26, "COMBO x" + S.combo, "#ff8cd1", false);
+    beep(740, 0.14, "triangle", 0.14, 320); buzz();
+    return res.points;
+  }
+  function sting() {
+    if (invuln > 0 || S.screen !== "playing") return false;
+    S.hearts--; S.stings++; S.chain = 0; S.combo = 1;
+    var spilled = load.length; load = [];
+    invuln = 2; shake = 0.45; flashT = 0.35;
+    burst(queen.x, queen.y, "#ff5d5d", 24);
+    addFloat(queen.x, queen.y - 52, spilled ? "STUNG! NECTAR SPILLED" : "STUNG!", "#ff5d5d", true);
+    beep(220, 0.25, "sawtooth", 0.13, -140); buzz();
+    if (wasp) { wasp.retreat = 2.2; }
+    if (S.hearts <= 0) endGame();
+    return true;
+  }
+
+  function autoTarget() {
+    var hive = L.hivePos(world.w);
+    var tx, ty;
+    if (load.length >= L.CAPACITY) { tx = hive.x; ty = hive.y; }
+    else {
+      var bestF = null, bestD = 1e9;
+      for (var i = 0; i < flowers.length; i++) {
+        var d = L.dist(queen.x, queen.y, flowers[i].x, flowers[i].y) - (flowers[i].golden ? 260 : 0);
+        if (d < bestD) { bestD = d; bestF = flowers[i]; }
+      }
+      if (bestF) { tx = bestF.x; ty = bestF.y; }
+      else { tx = hive.x; ty = hive.y; }
+      // bank a partial load if passing close to the hive with golden aboard
+      if (load.length && L.dist(queen.x, queen.y, hive.x, hive.y) < 150) { tx = hive.x; ty = hive.y; }
+    }
+    if (wasp && wasp.retreat <= 0) {
+      var wd = L.dist(queen.x, queen.y, wasp.x, wasp.y);
+      if (wd < 190) {
+        tx += (queen.x - wasp.x) / Math.max(1, wd) * 240;
+        ty += (queen.y - wasp.y) / Math.max(1, wd) * 240;
+      }
+    }
+    var c = L.clampToField(tx, ty, world.w);
+    queen.tx = c.x; queen.ty = c.y;
+  }
+
+  function update(dt) {
+    // ambient always animates
+    for (var i = floats.length - 1; i >= 0; i--) {
+      floats[i].age += dt; floats[i].y -= 44 * dt;
+      if (floats[i].age > 1.15) floats.splice(i, 1);
+    }
+    for (var p = particles.length - 1; p >= 0; p--) {
+      var pt = particles[p]; pt.age += dt;
+      pt.x += pt.vx * dt; pt.y += pt.vy * dt; pt.vy += 130 * dt;
+      if (pt.age > pt.life) particles.splice(p, 1);
+    }
+    if (shake > 0) shake -= dt;
+    if (flashT > 0) flashT -= dt;
+
+    // swarm always orbits the queen (title screen too)
+    var tNow = performance.now() / 1000;
+    for (var b = 0; b < swarm.length; b++) {
+      var bee = swarm[b];
+      var ox = Math.cos(bee.phase + tNow * bee.speed) * bee.rad;
+      var oy = Math.sin(bee.phase * 1.7 + tNow * bee.speed * 1.3) * bee.rad * 0.55;
+      var st = L.stepToward(bee.x, bee.y, queen.x + ox, queen.y + oy, 640, dt);
+      bee.x = st.x; bee.y = st.y;
+    }
+
+    if (S.screen !== "playing") {
+      if (S.screen === "title") {
+        queen.x = world.w / 2 + Math.sin(tNow * 0.7) * 70;
+        queen.y = 470 + Math.cos(tNow * 0.9) * 26;
+      }
+      return;
+    }
+    elapsed += dt;
+    S.timeLeft = Math.max(0, L.GAME_TIME - elapsed);
+    if (invuln > 0) invuln -= dt;
+    if (S.timeLeft <= 0) { endGame(); return; }
+
+    if (AUTO) autoTarget();
+    else if (pointer.down) { queen.tx = pointer.x; queen.ty = pointer.y; }
+    var kx = (keys.right ? 1 : 0) - (keys.left ? 1 : 0);
+    var ky = (keys.down ? 1 : 0) - (keys.up ? 1 : 0);
+    if (kx || ky) {
+      queen.tx = queen.x + kx * 200; queen.ty = queen.y + ky * 200;
+    }
+    var c = L.clampToField(queen.tx, queen.ty, world.w);
+    var prevX = queen.x, prevY = queen.y;
+    var mv = L.stepToward(queen.x, queen.y, c.x, c.y, L.QUEEN_SPEED, dt);
+    queen.x = mv.x; queen.y = mv.y;
+    queen.vx = dt > 0 ? (queen.x - prevX) / dt : 0;
+    queen.vy = dt > 0 ? (queen.y - prevY) / dt : 0;
+    if (Math.abs(queen.vx) > 12) queen.angle = queen.vx > 0 ? 0 : Math.PI;
+
+    // flowers: wilt, gather, respawn
+    var want = L.flowersWantedAt(elapsed, world.w);
+    for (var f = flowers.length - 1; f >= 0; f--) {
+      var fl = flowers[f];
+      fl.age += dt;
+      if (fl.age >= fl.life) { flowers.splice(f, 1); continue; }
+      if (load.length < L.CAPACITY && L.inRadius(queen.x, queen.y, fl.x, fl.y, L.COLLECT_R)) {
+        fl.progress += dt / L.COLLECT_TIME;
+        if (Math.random() < 0.5) particles.push({ x: fl.x + (Math.random() - 0.5) * 30, y: fl.y - 10,
+          vx: (queen.x - fl.x) * 1.4, vy: (queen.y - fl.y) * 1.4, age: 0, life: 0.35, color: "#ffe98a", r: 2.2 });
+        if (fl.progress >= 1) { collectFlower(fl); flowers.splice(f, 1); }
+      } else if (fl.progress > 0) fl.progress = Math.max(0, fl.progress - dt * 0.8);
+    }
+    while (flowers.length < want) spawnFlower();
+
+    // deposit at hive
+    var hive = L.hivePos(world.w);
+    if (load.length && L.inRadius(queen.x, queen.y, hive.x, hive.y, L.HIVE_R)) deposit();
+
+    // wasp
+    waspTimer -= dt;
+    if (!wasp && waspTimer <= 0) {
+      var side = Math.random() < 0.5 ? -40 : world.w + 40;
+      wasp = { x: side, y: 220 + Math.random() * 380, retreat: 0, wing: 0 };
+      addFloat(world.w / 2, 130, "WASP INCOMING!", "#ff9d6c", true);
+      beep(340, 0.2, "sawtooth", 0.08, 180);
+    }
+    if (wasp) {
+      wasp.wing += dt * 40;
+      if (wasp.retreat > 0) {
+        wasp.retreat -= dt;
+        var away = L.stepToward(wasp.x, wasp.y, wasp.x < world.w / 2 ? -70 : world.w + 70, 150, 420, dt);
+        wasp.x = away.x; wasp.y = away.y;
+        if (wasp.retreat <= 0) { wasp = null; waspTimer = L.waspIntervalAt(elapsed); }
+      } else {
+        var chase = L.stepToward(wasp.x, wasp.y, queen.x, queen.y, L.waspSpeedAt(elapsed), dt);
+        wasp.x = chase.x; wasp.y = chase.y;
+        if (L.inRadius(queen.x, queen.y, wasp.x, wasp.y, L.STING_R)) sting();
+      }
+    }
+  }
+
+  // ---------- drawing ----------
+  function rr(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+  }
+  function text(str, x, y, size, color, align, weight) {
+    ctx.font = (weight || 800) + " " + size + "px 'Segoe UI',system-ui,sans-serif";
+    ctx.textAlign = align || "center"; ctx.textBaseline = "middle";
+    ctx.fillStyle = color; ctx.fillText(str, x, y);
+  }
+  function drawBee(x, y, s, angle, golden, wingPhase) {
+    ctx.save(); ctx.translate(x, y); ctx.rotate(angle || 0); ctx.scale(s, s);
+    // wings
+    var flap = Math.sin(wingPhase) * 0.5;
+    ctx.fillStyle = "rgba(190,240,255,0.75)";
+    ctx.save(); ctx.rotate(-0.7 - flap); ctx.beginPath(); ctx.ellipse(-2, -11, 11, 5, 0, 0, 6.29); ctx.fill(); ctx.restore();
+    ctx.save(); ctx.rotate(0.5 + flap); ctx.beginPath(); ctx.ellipse(-2, 11, 11, 5, 0, 0, 6.29); ctx.fill(); ctx.restore();
+    // body
+    var g = ctx.createLinearGradient(-14, 0, 14, 0);
+    g.addColorStop(0, golden ? "#ffe98a" : "#ffd94d");
+    g.addColorStop(1, golden ? "#ffb84d" : "#f5a623");
+    ctx.fillStyle = g;
+    ctx.shadowColor = "#ffd94d"; ctx.shadowBlur = 12;
+    ctx.beginPath(); ctx.ellipse(0, 0, 15, 10.5, 0, 0, 6.29); ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = "#241a08";
+    ctx.fillRect(-7, -10, 5, 20); ctx.fillRect(2, -10.5, 5, 21);
+    // stinger + eye
+    ctx.beginPath(); ctx.moveTo(-15, 0); ctx.lineTo(-21, 0); ctx.lineTo(-15, 3); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = "#14100a"; ctx.beginPath(); ctx.arc(10, -3, 2.6, 0, 6.29); ctx.fill();
+    ctx.restore();
+  }
+  function drawFlower(fl, tNow) {
+    var sway = Math.sin(tNow * 1.6 + fl.sway) * 4;
+    var x = fl.x + sway, y = fl.y;
+    var wilt = fl.age / fl.life;
+    ctx.save();
+    // stem + leaf
+    ctx.strokeStyle = "#2fae6e"; ctx.lineWidth = 4; ctx.lineCap = "round";
+    ctx.beginPath(); ctx.moveTo(fl.x, fl.y + 52);
+    ctx.quadraticCurveTo(fl.x + sway * 0.4, fl.y + 26, x, y + 8); ctx.stroke();
+    ctx.fillStyle = "#2fae6e";
+    ctx.beginPath(); ctx.ellipse(fl.x + 12, fl.y + 34, 12, 5, -0.5, 0, 6.29); ctx.fill();
+    // petals
+    var pr = fl.golden ? 17 : 15;
+    ctx.shadowColor = fl.color; ctx.shadowBlur = fl.golden ? 26 : 16;
+    ctx.fillStyle = fl.color;
+    for (var i = 0; i < 6; i++) {
+      var a = i / 6 * Math.PI * 2 + Math.sin(tNow + fl.sway) * 0.08;
+      ctx.beginPath();
+      ctx.ellipse(x + Math.cos(a) * pr, y + Math.sin(a) * pr, pr * 0.78, pr * 0.5, a, 0, 6.29);
+      ctx.fill();
+    }
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = fl.golden ? "#fff3a6" : "#ffd94d";
+    ctx.beginPath(); ctx.arc(x, y, 10, 0, 6.29); ctx.fill();
+    ctx.fillStyle = "#b97a1e";
+    ctx.beginPath(); ctx.arc(x - 3, y - 2, 2, 0, 6.29); ctx.arc(x + 3, y + 2, 2, 0, 6.29); ctx.fill();
+    // wilt ring + gather progress
+    if (wilt > 0.55) {
+      ctx.strokeStyle = "rgba(255,93,93," + (0.35 + 0.4 * Math.sin(tNow * 6)) + ")";
+      ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.arc(x, y, 34, -Math.PI / 2, -Math.PI / 2 + (1 - wilt) * 6.29); ctx.stroke();
+    }
+    if (fl.progress > 0) {
+      ctx.strokeStyle = "#ffe98a"; ctx.lineWidth = 5;
+      ctx.beginPath(); ctx.arc(x, y, 40, -Math.PI / 2, -Math.PI / 2 + fl.progress * 6.29); ctx.stroke();
+    }
+    if (fl.golden) text("★", x, y - 44, 22, "#ffd94d");
+    ctx.restore();
+  }
+  function drawHive(tNow) {
+    var hive = L.hivePos(world.w);
+    ctx.save();
+    // branch
+    ctx.strokeStyle = "#4a3220"; ctx.lineWidth = 13; ctx.lineCap = "round";
+    ctx.beginPath(); ctx.moveTo(-10, 118); ctx.quadraticCurveTo(hive.x, 128, hive.x + 96, 104); ctx.stroke();
+    ctx.fillStyle = "#1e7a4d";
+    for (var i = 0; i < 7; i++) {
+      ctx.beginPath();
+      ctx.ellipse(6 + i * 26, 104 + Math.sin(i * 2.1) * 9, 17, 8, i * 0.7, 0, 6.29); ctx.fill();
+    }
+    // deposit ring pulses when carrying
+    if (S.screen === "playing" && load.length) {
+      ctx.strokeStyle = "rgba(125,255,178," + (0.5 + 0.35 * Math.sin(tNow * 5)) + ")";
+      ctx.lineWidth = 4; ctx.setLineDash([10, 8]);
+      ctx.beginPath(); ctx.arc(hive.x, hive.y, L.HIVE_R - 14, 0, 6.29); ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    // hive body: stacked golden bands
+    ctx.translate(hive.x, hive.y);
+    ctx.shadowColor = "#ffb84d"; ctx.shadowBlur = 22;
+    var bands = [[30, -46], [42, -28], [48, -8], [44, 12], [34, 30], [20, 44]];
+    for (var b = 0; b < bands.length; b++) {
+      ctx.fillStyle = b % 2 ? "#f5a623" : "#ffd94d";
+      ctx.beginPath(); ctx.ellipse(0, bands[b][1], bands[b][0], 15, 0, 0, 6.29); ctx.fill();
+    }
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = "#5a3a10";
+    ctx.beginPath(); ctx.ellipse(0, 18, 13, 10, 0, 0, 6.29); ctx.fill();
+    ctx.fillStyle = "#2b1c06";
+    ctx.beginPath(); ctx.ellipse(0, 18, 8, 6, 0, 0, 6.29); ctx.fill();
+    ctx.restore();
+    text("HIVE", hive.x, hive.y + 74, 15, "#ffd94d");
+  }
+  function draw() {
+    var tNow = performance.now() / 1000;
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    ctx.fillStyle = "#070914"; ctx.fillRect(0, 0, VW, VH);
+    ctx.translate(offX, offY); ctx.scale(scale, scale);
+    if (shake > 0) ctx.translate((Math.random() - 0.5) * 12 * shake, (Math.random() - 0.5) * 12 * shake);
+    var ww = world.w;
+    // sky
+    var sky = ctx.createLinearGradient(0, 0, 0, 800);
+    sky.addColorStop(0, "#0b1030"); sky.addColorStop(0.55, "#14204d"); sky.addColorStop(1, "#0d2b26");
+    ctx.fillStyle = sky; ctx.fillRect(0, 0, ww, 800);
+    for (var i = 0; i < stars.length; i++) {
+      ctx.globalAlpha = 0.35 + 0.4 * Math.abs(Math.sin(tNow + stars[i].tw));
+      ctx.fillStyle = "#cfe6ff";
+      ctx.beginPath(); ctx.arc(stars[i].x * ww, stars[i].y * 800, stars[i].r, 0, 6.29); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    // moon
+    ctx.fillStyle = "#fdf6d8"; ctx.shadowColor = "#fdf6d8"; ctx.shadowBlur = 30;
+    ctx.beginPath(); ctx.arc(ww - 74, 128, 30, 0, 6.29); ctx.fill(); ctx.shadowBlur = 0;
+    ctx.fillStyle = "rgba(230,220,180,0.6)";
+    ctx.beginPath(); ctx.arc(ww - 86, 118, 6, 0, 6.29); ctx.arc(ww - 64, 140, 4.5, 0, 6.29); ctx.fill();
+    // hills + meadow
+    ctx.fillStyle = "#10382c";
+    ctx.beginPath(); ctx.moveTo(0, 800); ctx.lineTo(0, 660);
+    ctx.quadraticCurveTo(ww * 0.3, 600, ww * 0.55, 656);
+    ctx.quadraticCurveTo(ww * 0.8, 706, ww, 648); ctx.lineTo(ww, 800); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = "#14532d";
+    ctx.beginPath(); ctx.moveTo(0, 800); ctx.lineTo(0, 726);
+    ctx.quadraticCurveTo(ww * 0.4, 686, ww * 0.7, 724);
+    ctx.quadraticCurveTo(ww * 0.9, 748, ww, 724); ctx.lineTo(ww, 800); ctx.closePath(); ctx.fill();
+    // grass tufts (deterministic)
+    ctx.strokeStyle = "rgba(64,200,130,0.55)"; ctx.lineWidth = 2.4; ctx.lineCap = "round";
+    for (var gi = 0; gi < 46; gi++) {
+      var gx = ((gi * 97) % 100) / 100 * ww;
+      var gy = 700 + ((gi * 53) % 84);
+      var bend = Math.sin(tNow * 2 + gi) * 3;
+      ctx.beginPath(); ctx.moveTo(gx, gy);
+      ctx.quadraticCurveTo(gx + bend, gy - 12, gx + bend * 1.8, gy - 20); ctx.stroke();
+    }
+    // fireflies
+    for (var fi = 0; fi < 14; fi++) {
+      var fx = ((fi * 173 + tNow * 14 * (fi % 3 + 1)) % (ww + 40)) - 20;
+      var fy = 300 + ((fi * 89) % 380) + Math.sin(tNow * 1.7 + fi * 2) * 16;
+      ctx.globalAlpha = 0.25 + 0.55 * Math.abs(Math.sin(tNow * 2 + fi));
+      ctx.fillStyle = "#ffe98a";
+      ctx.beginPath(); ctx.arc(fx, fy, 2.4, 0, 6.29); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    drawHive(tNow);
+    for (var f = 0; f < flowers.length; f++) drawFlower(flowers[f], tNow);
+
+    // wasp
+    if (wasp && S.screen === "playing") {
+      ctx.save(); ctx.translate(wasp.x, wasp.y);
+      var facing = queen.x >= wasp.x ? 1 : -1; ctx.scale(facing, 1);
+      ctx.fillStyle = "rgba(255,200,200,0.7)";
+      var wf = Math.sin(wasp.wing) * 0.6;
+      ctx.save(); ctx.rotate(-0.8 - wf); ctx.beginPath(); ctx.ellipse(-3, -15, 16, 6, 0, 0, 6.29); ctx.fill(); ctx.restore();
+      ctx.save(); ctx.rotate(0.6 + wf); ctx.beginPath(); ctx.ellipse(-3, 15, 16, 6, 0, 0, 6.29); ctx.fill(); ctx.restore();
+      ctx.fillStyle = "#ff7a3c"; ctx.shadowColor = "#ff5d5d"; ctx.shadowBlur = 18;
+      ctx.beginPath(); ctx.ellipse(0, 0, 22, 13, 0, 0, 6.29); ctx.fill(); ctx.shadowBlur = 0;
+      ctx.fillStyle = "#2b0f08";
+      ctx.fillRect(-12, -12.5, 6, 25); ctx.fillRect(-1, -13, 6, 26); ctx.fillRect(10, -11, 5, 22);
+      ctx.beginPath(); ctx.moveTo(-22, 0); ctx.lineTo(-32, 0); ctx.lineTo(-22, 4); ctx.closePath(); ctx.fill();
+      ctx.fillStyle = "#ff2222"; ctx.beginPath(); ctx.arc(16, -4, 3.4, 0, 6.29); ctx.fill();
+      ctx.restore();
+      text("WASP", wasp.x, wasp.y - 34, 13, "#ff9d6c");
+    }
+
+    // swarm + queen
+    var blink = invuln > 0 && Math.floor(tNow * 10) % 2 === 0;
+    if (!blink) {
+      for (var b = 0; b < swarm.length; b++) {
+        var bee = swarm[b];
+        var ba = Math.atan2(queen.y - bee.y, queen.x - bee.x);
+        drawBee(bee.x, bee.y, 0.62, ba, false, tNow * 42 + bee.phase * 7);
+      }
+      drawBee(queen.x, queen.y, 1.35, queen.angle, true, tNow * 46);
+      // crown
+      ctx.save(); ctx.translate(queen.x, queen.y - 24);
+      ctx.fillStyle = "#ffd94d"; ctx.shadowColor = "#ffd94d"; ctx.shadowBlur = 10;
+      ctx.beginPath();
+      ctx.moveTo(-11, 6); ctx.lineTo(-11, -5); ctx.lineTo(-5, 1); ctx.lineTo(0, -9);
+      ctx.lineTo(5, 1); ctx.lineTo(11, -5); ctx.lineTo(11, 6); ctx.closePath(); ctx.fill();
+      ctx.restore();
+      // carried nectar drops trailing the queen
+      for (var d = 0; d < load.length; d++) {
+        var dx = queen.x - 30 - d * 20, dy = queen.y + 20 + Math.sin(tNow * 5 + d) * 3;
+        ctx.fillStyle = load[d] ? "#ffd94d" : "#ffb84d";
+        ctx.shadowColor = "#ffd94d"; ctx.shadowBlur = 12;
+        ctx.beginPath();
+        ctx.moveTo(dx, dy - 10);
+        ctx.quadraticCurveTo(dx + 8, dy + 2, dx, dy + 9);
+        ctx.quadraticCurveTo(dx - 8, dy + 2, dx, dy - 10);
+        ctx.fill(); ctx.shadowBlur = 0;
+      }
+    }
+
+    // particles + floats
+    for (var p = 0; p < particles.length; p++) {
+      var pt = particles[p];
+      ctx.globalAlpha = 1 - pt.age / pt.life;
+      ctx.fillStyle = pt.color;
+      ctx.beginPath(); ctx.arc(pt.x, pt.y, pt.r, 0, 6.29); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    for (var fl2 = 0; fl2 < floats.length; fl2++) {
+      var fo = floats[fl2];
+      ctx.globalAlpha = Math.max(0, 1 - fo.age / 1.15);
+      text(fo.text, fo.x, fo.y, fo.big ? 27 : 19, fo.color);
+    }
+    ctx.globalAlpha = 1;
+    if (flashT > 0) { ctx.fillStyle = "rgba(255,60,60," + flashT * 0.5 + ")"; ctx.fillRect(0, 0, ww, 800); }
+
+    // HUD
+    ctx.fillStyle = "rgba(5,8,24,0.72)"; ctx.fillRect(0, 0, ww, L.HUD_H);
+    text("SCORE " + S.score, 16, 26, 24, "#ffffff", "left");
+    text("COMBO x" + S.combo, 16, 56, 18, S.combo > 1 ? "#ff8cd1" : "#8fa3d9", "left");
+    var secs = Math.ceil(S.timeLeft);
+    text(String(secs), ww / 2, 30, 36, secs <= 10 && S.screen === "playing" ? "#ff5d5d" : "#ffffff");
+    text("BANKED " + S.banked, ww / 2, 60, 15, "#8fa3d9");
+    var hearts = "";
+    for (var h = 0; h < L.MAX_HEARTS; h++) hearts += h < S.hearts ? "♥" : "♡";
+    text(hearts, ww - 16, 26, 24, "#ff8cd1", "right");
+    // nectar pips
+    for (var nd = 0; nd < L.CAPACITY; nd++) {
+      var nx = ww - 30 - nd * 26;
+      ctx.fillStyle = nd < load.length ? (load[nd] ? "#ffd94d" : "#ffb84d") : "rgba(255,255,255,0.16)";
+      ctx.beginPath();
+      ctx.moveTo(nx, 44); ctx.quadraticCurveTo(nx + 8, 56, nx, 63);
+      ctx.quadraticCurveTo(nx - 8, 56, nx, 44); ctx.fill();
+    }
+    text(muted ? "🔇" : "🔊", ww - 16, 60, 15, "#8fa3d9", "right");
+
+    if (S.screen === "title") {
+      ctx.fillStyle = "rgba(4,6,20,0.45)"; ctx.fillRect(0, L.HUD_H, ww, 800 - L.HUD_H);
+      text("NEON", ww / 2, 196, 58, "#ffd94d");
+      text("BEEKEEPER", ww / 2, 258, 58, "#ff8cd1");
+      text("Day 83 · 60 seconds of bee-swarm chaos", ww / 2, 306, 19, "#cfe6ff");
+      text("DRAG to fly the queen — the swarm follows!", ww / 2, 352, 20, "#ffffff");
+      text("Hover flowers to gather nectar (carry 3),", ww / 2, 384, 19, "#cfe6ff");
+      text("haul it back to the HIVE for 100 x combo.", ww / 2, 412, 19, "#cfe6ff");
+      text("Golden flowers pay 5x · dodge the wasp!", ww / 2, 444, 19, "#ffe98a");
+      if (S.best) text("BEST " + S.best, ww / 2, 486, 20, "#8fa3d9");
+      var pulse = 1 + Math.sin(tNow * 4) * 0.05;
+      ctx.save(); ctx.translate(ww / 2, 640); ctx.scale(pulse, pulse);
+      ctx.fillStyle = "#ffd94d"; rr(-118, -32, 236, 64, 32); ctx.fill();
+      text("TAP TO START", 0, 2, 27, "#3a2403");
+      ctx.restore();
+    } else if (S.screen === "over") {
+      ctx.fillStyle = "rgba(4,6,20,0.62)"; ctx.fillRect(0, L.HUD_H, ww, 800 - L.HUD_H);
+      text(S.hearts <= 0 ? "THE SWARM SCATTERS!" : "HONEY HARVESTED!", ww / 2, 240, 40, "#ffd94d");
+      text("SCORE " + S.score, ww / 2, 310, 48, "#ffffff");
+      text("Banked " + S.banked + " drops · " + S.goldenBanked + " golden · " + S.stings + " stings", ww / 2, 364, 20, "#cfe6ff");
+      if (S.flawless) text("FLAWLESS +500 — not one sting!", ww / 2, 402, 21, "#7dffb2");
+      text("BEST " + S.best, ww / 2, 446, 22, "#8fa3d9");
+      var pulse2 = 1 + Math.sin(tNow * 4) * 0.05;
+      ctx.save(); ctx.translate(ww / 2, 560); ctx.scale(pulse2, pulse2);
+      ctx.fillStyle = "#ffd94d"; rr(-118, -32, 236, 64, 32); ctx.fill();
+      text("TAP TO RETRY", 0, 2, 27, "#3a2403");
+      ctx.restore();
+    } else if (elapsed < 3.2) {
+      text("Gather nectar → back to the HIVE!", ww / 2, 112, 21, "#ffe98a");
+    }
+  }
+
+  var last = performance.now();
+  function frame(now) {
+    var dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    update(dt);
+    draw();
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+  if (AUTO) setTimeout(startGame, 350);
+
+  function toWorld(cx, cy) {
+    return { x: (cx - offX) / scale, y: (cy - offY) / scale };
+  }
+  canvas.addEventListener("pointerdown", function (e) {
+    e.preventDefault();
+    var p = toWorld(e.clientX, e.clientY);
+    if (p.x > world.w - 64 && p.y < L.HUD_H) { muted = !muted; return; }
+    pointer.down = true; pointer.x = p.x; pointer.y = p.y;
+    if (S.screen !== "playing") { pointer.down = false; startGame(); return; }
+    queen.tx = p.x; queen.ty = p.y;
+  });
+  canvas.addEventListener("pointermove", function (e) {
+    if (!pointer.down) return;
+    var p = toWorld(e.clientX, e.clientY);
+    pointer.x = p.x; pointer.y = p.y;
+  });
+  function release() { pointer.down = false; }
+  canvas.addEventListener("pointerup", release);
+  canvas.addEventListener("pointercancel", release);
+  window.addEventListener("keydown", function (e) {
+    var k = e.key.toLowerCase();
+    if (k === "arrowleft" || k === "a") keys.left = true;
+    if (k === "arrowright" || k === "d") keys.right = true;
+    if (k === "arrowup" || k === "w") keys.up = true;
+    if (k === "arrowdown" || k === "s") keys.down = true;
+    if (k === "m") muted = !muted;
+    if ((k === " " || k === "enter") && S.screen !== "playing") startGame();
+    if (k.indexOf("arrow") === 0 || k === " ") e.preventDefault();
+  });
+  window.addEventListener("keyup", function (e) {
+    var k = e.key.toLowerCase();
+    if (k === "arrowleft" || k === "a") keys.left = false;
+    if (k === "arrowright" || k === "d") keys.right = false;
+    if (k === "arrowup" || k === "w") keys.up = false;
+    if (k === "arrowdown" || k === "s") keys.down = false;
+  });
+
+  window.__game = {
+    state: function () {
+      return { screen: S.screen, score: S.score, best: S.best, combo: S.combo, chain: S.chain,
+        hearts: S.hearts, timeLeft: Math.round(S.timeLeft * 10) / 10,
+        elapsed: Math.round(elapsed * 10) / 10, banked: S.banked,
+        goldenBanked: S.goldenBanked, gathered: S.gathered, stings: S.stings,
+        load: load.slice(), loadCount: load.length, flowerCount: flowers.length,
+        queen: { x: Math.round(queen.x), y: Math.round(queen.y) },
+        wasp: wasp ? { x: Math.round(wasp.x), y: Math.round(wasp.y), retreat: wasp.retreat } : null,
+        worldW: world.w, flawless: S.flawless };
+    },
+    start: startGame,
+    setChain: function (n) { S.chain = n; S.combo = L.comboForChain(n); },
+    placeQueen: function (x, y) { queen.x = x; queen.y = y; queen.tx = x; queen.ty = y; },
+    clearFlowers: function () { flowers = []; },
+    spawnFlower: function (x, y, golden) { return spawnFlower(x, y, !!golden); },
+    debugCollect: function (golden) { if (load.length < L.CAPACITY) collectFlower({ x: queen.x, y: queen.y, golden: !!golden }); },
+    debugDeposit: function () { return deposit(); },
+    debugSting: function () { invuln = 0; return sting(); },
+    debugWasp: function () { waspTimer = 0; }
+  };
+})();
+</script>
+</body>
+</html>
