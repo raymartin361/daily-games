@@ -1,0 +1,964 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Neon Photographer — Day 84</title>
+<meta name="description" content="Neon Photographer — 60 seconds snapping neon skies! Drag the viewfinder over birds, planes and balloons, hit SHUTTER dead-centre for PERFECT 100 x combo. Golden eagles pay 5x — never photograph the red drone!">
+<script data-goatcounter="https://raymartin.goatcounter.com/count" async src="//gc.zgo.at/count.js"></script>
+<style>
+html,body{overflow:hidden;position:fixed;width:100%;overscroll-behavior:none}
+html,body{height:100%;margin:0;padding:0;background:#0a0618;touch-action:none;-webkit-user-select:none;user-select:none;font-family:'Segoe UI',system-ui,sans-serif}
+#c{position:fixed;inset:0;display:block;touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+/* Neon Photographer — Day 84. A 60-second skyline photography game.
+   DRAG the camera viewfinder (arrows/WASD too) over the neon dusk
+   skyline and tap SHUTTER (or Space) to snap the subjects flying by:
+   birds, planes, balloons, helicopters and kites. Dead-centre in the
+   inner zone = PERFECT 100 x combo; anywhere else in frame = 50 x
+   combo. Chain 4 scoring shots to raise the combo x1->x5. Every 6th
+   subject is a GOLDEN EAGLE worth 5x. An empty shot resets the combo.
+   Photograph the red photo-bomber DRONE and it costs a heart (3).
+   Flawless (no drone shots) +500. Best score saved. M mutes. */
+if (typeof document !== "undefined") {
+  document.addEventListener("touchmove", function (e) { e.preventDefault(); }, { passive: false });
+}
+
+//LOGIC-START
+var PhotographerLogic = (function () {
+  var W = 480, H = 720;
+  var GAME_TIME = 60, MAX_HEARTS = 3;
+  var HUD_H = 76;
+  var PERFECT_POINTS = 100, FRAME_POINTS = 50;
+  var GOLD_EVERY = 6;
+  var FLAWLESS_BONUS = 500;
+  var FRAME_HW = 95, FRAME_HH = 72;      // viewfinder half-size
+  var INNER_HW = 42, INNER_HH = 32;      // PERFECT inner zone half-size
+  var COOLDOWN = 0.45;                   // shutter cooldown seconds
+  var VF_SPEED = 1050;                   // viewfinder chase speed px/s
+  var TYPES = ["bird", "plane", "balloon", "heli", "kite"];
+  var SPEEDS = { bird: [130, 195], plane: [265, 335], balloon: [55, 85],
+    heli: [150, 215], kite: [90, 135], eagle: [205, 255], drone: [120, 165] };
+
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  function computeWorld(vw) {
+    var w = Math.round(vw * 0.92);
+    if (w < 480) w = 480;
+    if (w > 1120) w = 1120;
+    return { w: w, h: 720 };
+  }
+  function makeState() {
+    return { screen: "title", score: 0, best: 0, combo: 1, chain: 0,
+      shots: 0, perfects: 0, goldenShots: 0, misses: 0, droneHits: 0,
+      hearts: MAX_HEARTS, timeLeft: GAME_TIME, flawless: false };
+  }
+  function comboForChain(chain) {
+    var c = 1 + Math.floor(chain / 4);
+    return c > 5 ? 5 : c;
+  }
+  function isGoldenSpawn(n) { return n > 0 && n % GOLD_EVERY === 0; }
+  function scorePoints(base, combo, golden) {
+    return base * combo * (golden ? 5 : 1);
+  }
+  function inFrame(sx, sy, vx, vy) {
+    return Math.abs(sx - vx) <= FRAME_HW && Math.abs(sy - vy) <= FRAME_HH;
+  }
+  function inInnerZone(sx, sy, vx, vy) {
+    return Math.abs(sx - vx) <= INNER_HW && Math.abs(sy - vy) <= INNER_HH;
+  }
+  // Evaluate one shutter press. subjects: [{x,y,golden,drone}].
+  // A drone anywhere in frame photo-bombs the shot (heart lost).
+  // Otherwise the subject closest to centre (normalised) is captured:
+  // inner zone = PERFECT 100, rest of frame = 50, both x combo (x5 golden).
+  // Nothing in frame = miss. Returns {kind, index, base, points}.
+  function evaluateShot(subjects, vx, vy, combo) {
+    var i, s;
+    for (i = 0; i < subjects.length; i++) {
+      s = subjects[i];
+      if (s.drone && inFrame(s.x, s.y, vx, vy)) {
+        return { kind: "drone", index: i, base: 0, points: 0 };
+      }
+    }
+    var best = -1, bestD = 1e9;
+    for (i = 0; i < subjects.length; i++) {
+      s = subjects[i];
+      if (s.drone || !inFrame(s.x, s.y, vx, vy)) continue;
+      var dx = (s.x - vx) / FRAME_HW, dy = (s.y - vy) / FRAME_HH;
+      var d = dx * dx + dy * dy;
+      if (d < bestD) { bestD = d; best = i; }
+    }
+    if (best < 0) return { kind: "miss", index: -1, base: 0, points: 0 };
+    s = subjects[best];
+    var perfect = inInnerZone(s.x, s.y, vx, vy);
+    var base = perfect ? PERFECT_POINTS : FRAME_POINTS;
+    return { kind: perfect ? "perfect" : "good", index: best, base: base,
+      points: scorePoints(base, combo, !!s.golden) };
+  }
+  function flawlessBonus(hearts, scoringShots) {
+    return (hearts === MAX_HEARTS && scoringShots > 0) ? FLAWLESS_BONUS : 0;
+  }
+  function timeLeftAt(elapsed) { return Math.max(0, GAME_TIME - elapsed); }
+  function spawnIntervalAt(t) { return 0.95 - 0.35 * (clamp(t, 0, GAME_TIME) / GAME_TIME); }
+  function droneIntervalAt(t) { return 9 - 2.5 * (clamp(t, 0, GAME_TIME) / GAME_TIME); }
+  function maxSubjectsAt(ww) { return ww < 680 ? 5 : (ww < 950 ? 7 : 9); }
+  function clampViewfinder(x, y, ww) {
+    return { x: clamp(x, 58, ww - 58), y: clamp(y, HUD_H + 52, 552) };
+  }
+  function shutterRect(ww) { return { x: ww / 2 - 96, y: 626, w: 192, h: 66 }; }
+  function inShutter(px, py, ww) {
+    var r = shutterRect(ww);
+    return px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h;
+  }
+  function dist(ax, ay, bx, by) {
+    var dx = ax - bx, dy = ay - by;
+    return Math.sqrt(dx * dx + dy * dy);
+  }
+  function stepToward(x, y, tx, ty, speed, dt) {
+    var d = dist(x, y, tx, ty);
+    if (d === 0) return { x: x, y: y, arrived: true };
+    var step = speed * dt;
+    if (step >= d) return { x: tx, y: ty, arrived: true };
+    return { x: x + (tx - x) / d * step, y: y + (ty - y) / d * step, arrived: false };
+  }
+  return { W: W, H: H, GAME_TIME: GAME_TIME, MAX_HEARTS: MAX_HEARTS,
+    HUD_H: HUD_H, PERFECT_POINTS: PERFECT_POINTS, FRAME_POINTS: FRAME_POINTS,
+    GOLD_EVERY: GOLD_EVERY, FLAWLESS_BONUS: FLAWLESS_BONUS,
+    FRAME_HW: FRAME_HW, FRAME_HH: FRAME_HH, INNER_HW: INNER_HW,
+    INNER_HH: INNER_HH, COOLDOWN: COOLDOWN, VF_SPEED: VF_SPEED,
+    TYPES: TYPES, SPEEDS: SPEEDS,
+    clamp: clamp, computeWorld: computeWorld, makeState: makeState,
+    comboForChain: comboForChain, isGoldenSpawn: isGoldenSpawn,
+    scorePoints: scorePoints, inFrame: inFrame, inInnerZone: inInnerZone,
+    evaluateShot: evaluateShot, flawlessBonus: flawlessBonus,
+    timeLeftAt: timeLeftAt, spawnIntervalAt: spawnIntervalAt,
+    droneIntervalAt: droneIntervalAt, maxSubjectsAt: maxSubjectsAt,
+    clampViewfinder: clampViewfinder, shutterRect: shutterRect,
+    inShutter: inShutter, dist: dist, stepToward: stepToward };
+})();
+if (typeof window !== "undefined") window.PhotographerLogic = PhotographerLogic;
+//LOGIC-END
+
+(function () {
+  if (typeof document === "undefined") return;
+  var L = PhotographerLogic;
+  var canvas = document.getElementById("c");
+  var ctx = canvas.getContext("2d");
+  var VW = 0, VH = 0, DPR = 1;
+  var world = { w: 480, h: 720 };
+  var scale = 1, offX = 0, offY = 0;
+
+  function resize() {
+    VW = window.innerWidth; VH = window.innerHeight;
+    DPR = Math.min(window.devicePixelRatio || 1, 3);
+    canvas.width = Math.round(VW * DPR);
+    canvas.height = Math.round(VH * DPR);
+    canvas.style.width = VW + "px";
+    canvas.style.height = VH + "px";
+    world = L.computeWorld(VW);
+    scale = Math.min(VW / world.w, VH / world.h);
+    offX = (VW - world.w * scale) / 2;
+    offY = (VH - world.h * scale) / 2;
+  }
+  window.addEventListener("resize", resize);
+  window.addEventListener("orientationchange", resize);
+  resize();
+
+  var AUTO = /[?&]auto=1/.test(location.search);
+  var S = L.makeState();
+  try { S.best = parseInt(localStorage.getItem("neon_photographer_best") || "0", 10) || 0; } catch (e) {}
+
+  var vf = { x: 240, y: 320, tx: 240, ty: 320 };
+  var subjects = [], floats = [], particles = [], polaroids = [];
+  var spawnSeq = 0, elapsed = 0, shake = 0, flashT = 0, flashRed = false;
+  var cooldown = 0, spawnTimer = 0.4, droneTimer = 6.5, shutterPulse = 0;
+  var pointer = { down: false, x: 240, y: 320, touch: false };
+  var keys = {};
+  var muted = false, audio = null;
+  var stars = [];
+  for (var si = 0; si < 80; si++) stars.push({ x: Math.random(), y: Math.random() * 0.4, r: Math.random() * 1.5 + 0.4, tw: Math.random() * 6.28 });
+  var clouds = [];
+  for (var ci = 0; ci < 7; ci++) clouds.push({ x: Math.random(), y: 0.1 + Math.random() * 0.34, s: 0.7 + Math.random() * 1.1, v: 4 + Math.random() * 8 });
+
+  function beep(freq, dur, type, vol, slide) {
+    if (muted) return;
+    try {
+      if (!audio) audio = new (window.AudioContext || window.webkitAudioContext)();
+      if (audio.state === "suspended") audio.resume();
+      var o = audio.createOscillator(), g = audio.createGain();
+      o.type = type || "sine"; o.frequency.value = freq;
+      if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(40, freq + slide), audio.currentTime + dur);
+      g.gain.setValueAtTime(vol || 0.12, audio.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + dur);
+      o.connect(g); g.connect(audio.destination);
+      o.start(); o.stop(audio.currentTime + dur);
+    } catch (e) {}
+  }
+  function buzz(ms) { if (navigator.vibrate) try { navigator.vibrate(ms || 25); } catch (e) {} }
+  function shutterSfx() {
+    beep(1900, 0.05, "square", 0.07, -900);
+    setTimeout(function () { beep(1200, 0.06, "square", 0.06, -600); }, 55);
+  }
+
+  var BIRD_COLORS = ["#6cf0ff", "#ff8cd1", "#7dffb2", "#b18cff", "#ff9d6c"];
+  function spawnSubject(type, atX, atY, vx, vy, golden, drone) {
+    var dir = vx !== undefined ? (vx >= 0 ? 1 : -1) : (Math.random() < 0.5 ? 1 : -1);
+    var sp = L.SPEEDS[type] || [120, 180];
+    var speed = sp[0] + Math.random() * (sp[1] - sp[0]);
+    var ramp = 1 + 0.35 * (elapsed / L.GAME_TIME);
+    var s = {
+      type: type, golden: !!golden, drone: !!drone, dir: dir,
+      x: atX !== undefined ? atX : (dir > 0 ? -70 : world.w + 70),
+      y: atY !== undefined ? atY : 140 + Math.random() * 330,
+      baseY: 0, vx: vx !== undefined ? vx : dir * speed * ramp,
+      vy: vy !== undefined ? vy : 0,
+      phase: Math.random() * 6.28, age: 0,
+      color: BIRD_COLORS[Math.floor(Math.random() * BIRD_COLORS.length)]
+    };
+    s.baseY = s.y;
+    subjects.push(s);
+    return s;
+  }
+  function spawnNext() {
+    spawnSeq++;
+    if (L.isGoldenSpawn(spawnSeq)) {
+      var e = spawnSubject("eagle", undefined, 150 + Math.random() * 260, undefined, 0, true, false);
+      addFloat(world.w / 2, 116, "GOLDEN EAGLE!", "#ffd94d", true);
+      beep(1320, 0.14, "sine", 0.1, 300);
+      return e;
+    }
+    var type = L.TYPES[Math.floor(Math.random() * L.TYPES.length)];
+    return spawnSubject(type);
+  }
+  function spawnDrone() {
+    var d = spawnSubject("drone", undefined, 170 + Math.random() * 280, undefined, 0, false, true);
+    addFloat(world.w / 2, 116, "DRONE — DON'T SHOOT IT!", "#ff5d5d", true);
+    beep(300, 0.18, "sawtooth", 0.08, 160);
+    return d;
+  }
+  function addFloat(x, y, text, color, big) {
+    var m = big ? 104 : 78;
+    floats.push({ x: L.clamp(x, m, Math.max(m, world.w - m)), y: y, text: text, color: color, age: 0, big: !!big });
+  }
+  function burst(x, y, color, n) {
+    for (var i = 0; i < n; i++) {
+      var a = Math.random() * Math.PI * 2, sp = 40 + Math.random() * 160;
+      particles.push({ x: x, y: y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 30, age: 0, life: 0.45 + Math.random() * 0.5, color: color, r: 2 + Math.random() * 3 });
+    }
+  }
+
+  function startGame() {
+    var best = S.best;
+    S = L.makeState(); S.best = best; S.screen = "playing";
+    subjects = []; floats = []; particles = []; polaroids = [];
+    spawnSeq = 0; elapsed = 0; shake = 0; flashT = 0; cooldown = 0;
+    spawnTimer = 0.25; droneTimer = 6.5;
+    vf.x = world.w / 2; vf.y = 320; vf.tx = vf.x; vf.ty = vf.y;
+    for (var i = 0; i < 4; i++) {
+      var s = spawnNext();
+      s.x = world.w * (0.2 + 0.3 * i) + (Math.random() - 0.5) * 60;
+      s.baseY = s.y;
+    }
+    beep(660, 0.12, "triangle", 0.12, 220);
+  }
+  function endGame() {
+    S.screen = "over";
+    var bonus = L.flawlessBonus(S.hearts, S.shots);
+    if (bonus > 0) { S.flawless = true; S.score += bonus; }
+    if (S.score > S.best) {
+      S.best = S.score;
+      try { localStorage.setItem("neon_photographer_best", String(S.best)); } catch (e) {}
+    }
+    beep(523, 0.16, "triangle", 0.14); setTimeout(function () { beep(784, 0.22, "triangle", 0.14); }, 140);
+  }
+
+  function snap() {
+    if (S.screen !== "playing" || cooldown > 0) return null;
+    cooldown = L.COOLDOWN;
+    shutterPulse = 0.22;
+    flashT = 0.28; flashRed = false;
+    shutterSfx(); buzz(18);
+    var res = L.evaluateShot(subjects, vf.x, vf.y, S.combo);
+    if (res.kind === "drone") {
+      var d = subjects[res.index];
+      subjects.splice(res.index, 1);
+      S.hearts--; S.droneHits++; S.chain = 0; S.combo = 1;
+      flashRed = true; shake = 0.45;
+      burst(d.x, d.y, "#ff5d5d", 26);
+      addFloat(vf.x, vf.y - L.FRAME_HH - 26, "DRONE PHOTO-BOMB! -1 ♥", "#ff5d5d", true);
+      polaroids.unshift({ type: "drone", golden: false, perfect: false, bad: true });
+      beep(220, 0.25, "sawtooth", 0.13, -140); buzz(70);
+      if (S.hearts <= 0) endGame();
+    } else if (res.kind === "miss") {
+      S.misses++; S.chain = 0; S.combo = 1;
+      addFloat(vf.x, vf.y - L.FRAME_HH - 26, "MISS — combo lost", "#8fa3d9", false);
+      beep(340, 0.12, "sine", 0.09, -120);
+    } else {
+      var s = subjects[res.index];
+      subjects.splice(res.index, 1);
+      S.score += res.points;
+      S.shots++;
+      if (res.kind === "perfect") S.perfects++;
+      if (s.golden) S.goldenShots++;
+      S.chain++; S.combo = L.comboForChain(S.chain);
+      burst(s.x, s.y, s.golden ? "#ffd94d" : "#ffffff", s.golden ? 30 : 16);
+      var label = (res.kind === "perfect" ? "PERFECT +" : "+") + res.points;
+      addFloat(s.x, s.y - 46, label, s.golden ? "#ffd94d" : (res.kind === "perfect" ? "#7dffb2" : "#ffffff"), true);
+      if (s.golden) addFloat(s.x, s.y - 78, "GOLDEN EAGLE 5x!", "#ffd94d", false);
+      if (S.combo > 1 && S.chain % 4 === 0) addFloat(vf.x, vf.y + L.FRAME_HH + 28, "COMBO x" + S.combo + "!", "#ff8cd1", true);
+      polaroids.unshift({ type: s.type, golden: s.golden, perfect: res.kind === "perfect", bad: false, color: s.color });
+      beep(res.kind === "perfect" ? 1180 : 880, 0.12, "sine", 0.12, 260);
+    }
+    if (polaroids.length > 5) polaroids.length = 5;
+    return res;
+  }
+
+  function autoPlay(dt) {
+    // aim at the best subject (golden first), lead the target, snap
+    // when it sits in the inner zone and no drone is in frame.
+    var best = null, bestScore = 1e18;
+    for (var i = 0; i < subjects.length; i++) {
+      var s = subjects[i];
+      if (s.drone) continue;
+      if (s.x < -30 || s.x > world.w + 30) continue;
+      var d = L.dist(vf.x, vf.y, s.x, s.y) - (s.golden ? 420 : 0);
+      if (d < bestScore) { bestScore = d; best = s; }
+    }
+    if (!best) { vf.tx = world.w / 2; vf.ty = 320; return; }
+    var lead = Math.min(0.35, L.dist(vf.x, vf.y, best.x, best.y) / L.VF_SPEED);
+    var c = L.clampViewfinder(best.x + best.vx * lead, best.y + best.vy * lead, world.w);
+    vf.tx = c.x; vf.ty = c.y;
+    if (cooldown <= 0 && L.inInnerZone(best.x, best.y, vf.x, vf.y)) {
+      var res = L.evaluateShot(subjects, vf.x, vf.y, S.combo);
+      if (res.kind === "perfect" || res.kind === "good") snap();
+    }
+  }
+
+  function update(dt) {
+    var i;
+    for (i = floats.length - 1; i >= 0; i--) {
+      floats[i].age += dt; floats[i].y -= 42 * dt;
+      if (floats[i].age > 1.15) floats.splice(i, 1);
+    }
+    for (i = particles.length - 1; i >= 0; i--) {
+      var pt = particles[i]; pt.age += dt;
+      pt.x += pt.vx * dt; pt.y += pt.vy * dt; pt.vy += 140 * dt;
+      if (pt.age > pt.life) particles.splice(i, 1);
+    }
+    if (shake > 0) shake -= dt;
+    if (flashT > 0) flashT -= dt;
+    if (shutterPulse > 0) shutterPulse -= dt;
+    if (cooldown > 0) cooldown -= dt;
+
+    // subjects always drift (title screen ambience too)
+    for (i = subjects.length - 1; i >= 0; i--) {
+      var s = subjects[i];
+      s.age += dt;
+      s.x += s.vx * dt;
+      if (s.type === "balloon") s.y = s.baseY + Math.sin(s.age * 0.9 + s.phase) * 26;
+      else if (s.type === "kite") s.y = s.baseY + Math.sin(s.age * 2.1 + s.phase) * 34;
+      else if (s.type === "bird" || s.type === "eagle") s.y = s.baseY + Math.sin(s.age * 3 + s.phase) * 12;
+      else if (s.type === "drone") s.y = s.baseY + Math.sin(s.age * 4.2 + s.phase) * 16;
+      else s.y += s.vy * dt;
+      if (S.screen === "playing" && (s.x < -110 || s.x > world.w + 110)) subjects.splice(i, 1);
+    }
+
+    if (S.screen === "title") {
+      if (subjects.length < 4 && Math.random() < dt * 0.7) spawnSubject(L.TYPES[Math.floor(Math.random() * L.TYPES.length)]);
+      var tNow = performance.now() / 1000;
+      vf.x = world.w / 2 + Math.sin(tNow * 0.55) * Math.min(120, world.w * 0.22);
+      vf.y = 330 + Math.cos(tNow * 0.8) * 40;
+      vf.tx = vf.x; vf.ty = vf.y;
+      return;
+    }
+    if (S.screen !== "playing") return;
+
+    elapsed += dt;
+    S.timeLeft = L.timeLeftAt(elapsed);
+    if (S.timeLeft <= 0) { endGame(); return; }
+
+    spawnTimer -= dt;
+    var live = 0;
+    for (i = 0; i < subjects.length; i++) if (!subjects[i].drone) live++;
+    if (spawnTimer <= 0) {
+      if (live < L.maxSubjectsAt(world.w)) spawnNext();
+      spawnTimer = L.spawnIntervalAt(elapsed) * (0.75 + Math.random() * 0.5);
+    }
+    droneTimer -= dt;
+    if (droneTimer <= 0) {
+      spawnDrone();
+      droneTimer = L.droneIntervalAt(elapsed) * (0.85 + Math.random() * 0.4);
+    }
+
+    if (AUTO) autoPlay(dt);
+    else if (pointer.down) {
+      vf.tx = pointer.x; vf.ty = pointer.y - (pointer.touch ? 64 : 0);
+    }
+    var kx = (keys.right ? 1 : 0) - (keys.left ? 1 : 0);
+    var ky = (keys.down ? 1 : 0) - (keys.up ? 1 : 0);
+    if (kx || ky) { vf.tx = vf.x + kx * 240; vf.ty = vf.y + ky * 240; }
+    var c = L.clampViewfinder(vf.tx, vf.ty, world.w);
+    var mv = L.stepToward(vf.x, vf.y, c.x, c.y, L.VF_SPEED, dt);
+    vf.x = mv.x; vf.y = mv.y;
+  }
+
+  // ---------- drawing ----------
+  function rr(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+  }
+  function text(str, x, y, size, color, align, weight) {
+    ctx.font = (weight || 800) + " " + size + "px 'Segoe UI',system-ui,sans-serif";
+    ctx.textAlign = align || "center"; ctx.textBaseline = "middle";
+    ctx.fillStyle = color; ctx.fillText(str, x, y);
+  }
+  // deterministic pseudo-random from an integer seed
+  function prand(n) { var v = Math.sin(n * 127.1 + 311.7) * 43758.5453; return v - Math.floor(v); }
+
+  function drawSkyline(ww, tNow) {
+    // back row silhouettes
+    var x = -20, idx = 0;
+    ctx.fillStyle = "#1b1440";
+    while (x < ww + 40) {
+      var bw = 52 + prand(idx * 3 + 1) * 58;
+      var bh = 120 + prand(idx * 3 + 2) * 150;
+      ctx.fillRect(x, 720 - bh, bw, bh);
+      x += bw + 6; idx++;
+    }
+    // front row with lit windows + neon signs
+    x = -14; idx = 100;
+    var signs = ["#ff8cd1", "#6cf0ff", "#7dffb2", "#ffd94d", "#b18cff"];
+    while (x < ww + 40) {
+      var w2 = 58 + prand(idx * 5 + 1) * 64;
+      var h2 = 84 + prand(idx * 5 + 2) * 128;
+      var top = 720 - h2;
+      ctx.fillStyle = "#100b2e";
+      ctx.fillRect(x, top, w2, h2);
+      ctx.fillStyle = "rgba(108,240,255,0.5)";
+      ctx.fillRect(x, top, w2, 2.5);
+      // windows
+      for (var wy = top + 14; wy < 706; wy += 17) {
+        for (var wx = x + 8; wx < x + w2 - 8; wx += 15) {
+          var lit = prand(Math.round(wx) * 7 + Math.round(wy) * 13);
+          if (lit > 0.45) {
+            ctx.fillStyle = lit > 0.85 ? "rgba(255,217,77,0.95)" : "rgba(160,220,255,0.75)";
+            ctx.fillRect(wx, wy, 7, 9);
+          }
+        }
+      }
+      // neon sign strip on some buildings
+      if (prand(idx * 5 + 3) > 0.55) {
+        var sc = signs[idx % signs.length];
+        ctx.save();
+        ctx.shadowColor = sc; ctx.shadowBlur = 14;
+        ctx.fillStyle = sc;
+        ctx.fillRect(x + w2 - 13, top + 16, 5, 44 + prand(idx) * 40);
+        ctx.restore();
+      }
+      // antenna + blinking beacon
+      if (prand(idx * 5 + 4) > 0.6) {
+        ctx.strokeStyle = "#2b3572"; ctx.lineWidth = 3;
+        ctx.beginPath(); ctx.moveTo(x + w2 / 2, top); ctx.lineTo(x + w2 / 2, top - 30); ctx.stroke();
+        if (Math.sin(tNow * 2.4 + idx) > 0.2) {
+          ctx.fillStyle = "#ff5d5d"; ctx.shadowColor = "#ff5d5d"; ctx.shadowBlur = 10;
+          ctx.beginPath(); ctx.arc(x + w2 / 2, top - 33, 3.6, 0, 6.29); ctx.fill(); ctx.shadowBlur = 0;
+        }
+      }
+      x += w2 + 8; idx++;
+    }
+  }
+
+  function drawSubject(s, tNow, mini) {
+    var k = mini ? 0.62 : 1;
+    ctx.save();
+    ctx.translate(s.x, s.y);
+    ctx.scale(s.dir * k, k);
+    var flap = Math.sin(tNow * 14 + s.phase);
+    if (s.type === "bird" || s.type === "eagle") {
+      var gold = s.type === "eagle";
+      var body = gold ? "#ffd94d" : s.color;
+      var wing = gold ? "#f5a623" : s.color;
+      ctx.shadowColor = body; ctx.shadowBlur = gold ? 22 : 12;
+      // far wing
+      ctx.fillStyle = wing; ctx.globalAlpha = 0.65;
+      ctx.beginPath();
+      ctx.moveTo(-2, -2);
+      ctx.quadraticCurveTo(-16, -26 - flap * 12, -38, -18 - flap * 16);
+      ctx.quadraticCurveTo(-16, -6, 4, 2); ctx.closePath(); ctx.fill();
+      ctx.globalAlpha = 1;
+      // tail
+      ctx.fillStyle = wing;
+      ctx.beginPath(); ctx.moveTo(-20, 0); ctx.lineTo(-36, -8); ctx.lineTo(-33, 4); ctx.lineTo(-36, 12); ctx.closePath(); ctx.fill();
+      // body
+      var g = ctx.createLinearGradient(-24, 0, 26, 0);
+      g.addColorStop(0, wing); g.addColorStop(1, body);
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.ellipse(0, 0, gold ? 27 : 23, gold ? 13 : 11, 0, 0, 6.29); ctx.fill();
+      ctx.shadowBlur = 0;
+      // near wing
+      ctx.fillStyle = body;
+      ctx.beginPath();
+      ctx.moveTo(0, 2);
+      ctx.quadraticCurveTo(-10, 24 + flap * 13, -34, 20 + flap * 17);
+      ctx.quadraticCurveTo(-12, 6, 8, 4); ctx.closePath(); ctx.fill();
+      // head + beak
+      ctx.beginPath(); ctx.arc(22, -6, 9.5, 0, 6.29); ctx.fill();
+      ctx.fillStyle = gold ? "#ff9d3c" : "#ffd94d";
+      ctx.beginPath(); ctx.moveTo(30, -8); ctx.lineTo(42, -4); ctx.lineTo(30, -1); ctx.closePath(); ctx.fill();
+      ctx.fillStyle = "#14100a";
+      ctx.beginPath(); ctx.arc(24, -8, 2.4, 0, 6.29); ctx.fill();
+      if (gold) { ctx.restore(); text("★", s.x, s.y - 42, 22, "#ffd94d"); ctx.save(); }
+    } else if (s.type === "plane") {
+      ctx.strokeStyle = "rgba(207,230,255,0.4)"; ctx.lineWidth = 3; ctx.lineCap = "round";
+      ctx.beginPath(); ctx.moveTo(-46, 4); ctx.lineTo(-104, 8); ctx.stroke();
+      ctx.shadowColor = "#6cf0ff"; ctx.shadowBlur = 14;
+      var pg = ctx.createLinearGradient(-44, 0, 48, 0);
+      pg.addColorStop(0, "#8fa3d9"); pg.addColorStop(1, "#e8ecff");
+      ctx.fillStyle = pg;
+      ctx.beginPath(); ctx.ellipse(0, 0, 47, 11, 0, 0, 6.29); ctx.fill();
+      ctx.shadowBlur = 0;
+      // tail fin + wing
+      ctx.fillStyle = "#ff8cd1";
+      ctx.beginPath(); ctx.moveTo(-38, -4); ctx.lineTo(-50, -26); ctx.lineTo(-34, -24); ctx.lineTo(-26, -6); ctx.closePath(); ctx.fill();
+      ctx.fillStyle = "#6cf0ff";
+      ctx.beginPath(); ctx.moveTo(-4, 4); ctx.lineTo(-22, 30); ctx.lineTo(-8, 32); ctx.lineTo(10, 8); ctx.closePath(); ctx.fill();
+      ctx.fillStyle = "#b18cff";
+      ctx.beginPath(); ctx.moveTo(2, -6); ctx.lineTo(-12, -26); ctx.lineTo(-2, -27); ctx.lineTo(12, -8); ctx.closePath(); ctx.fill();
+      // windows + cockpit
+      ctx.fillStyle = "#14204d";
+      for (var wi = 0; wi < 6; wi++) { ctx.beginPath(); ctx.arc(-24 + wi * 11, -3, 3, 0, 6.29); ctx.fill(); }
+      ctx.fillStyle = "#6cf0ff";
+      ctx.beginPath(); ctx.ellipse(36, -4, 8, 4.5, -0.3, 0, 6.29); ctx.fill();
+      if (Math.sin(tNow * 6 + s.phase) > 0.4) {
+        ctx.fillStyle = "#ff5d5d"; ctx.shadowColor = "#ff5d5d"; ctx.shadowBlur = 10;
+        ctx.beginPath(); ctx.arc(-48, -26, 3.4, 0, 6.29); ctx.fill(); ctx.shadowBlur = 0;
+      }
+    } else if (s.type === "balloon") {
+      var cols = ["#ff8cd1", "#ffd94d", "#6cf0ff", "#7dffb2", "#ff8cd1"];
+      ctx.shadowColor = "#ff8cd1"; ctx.shadowBlur = 16;
+      ctx.fillStyle = "#ff8cd1";
+      ctx.beginPath(); ctx.ellipse(0, -16, 30, 34, 0, 0, 6.29); ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.save();
+      ctx.beginPath(); ctx.ellipse(0, -16, 30, 34, 0, 0, 6.29); ctx.clip();
+      for (var bi = 0; bi < 5; bi++) {
+        ctx.fillStyle = cols[bi];
+        ctx.fillRect(-30 + bi * 12, -52, 12, 72);
+      }
+      ctx.fillStyle = "rgba(255,255,255,0.20)";
+      ctx.beginPath(); ctx.ellipse(-11, -30, 9, 18, -0.35, 0, 6.29); ctx.fill();
+      ctx.restore();
+      ctx.strokeStyle = "#cfe6ff"; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(-14, 12); ctx.lineTo(-9, 30); ctx.moveTo(14, 12); ctx.lineTo(9, 30); ctx.stroke();
+      ctx.fillStyle = "#b97a1e"; rr(-11, 30, 22, 16, 3); ctx.fill();
+      ctx.fillStyle = "#8a5a12"; ctx.fillRect(-11, 36, 22, 3);
+      ctx.fillStyle = "#ffd94d"; ctx.beginPath(); ctx.arc(0, 24, 3.5, 0, 6.29); ctx.fill();
+    } else if (s.type === "heli") {
+      ctx.shadowColor = "#7dffb2"; ctx.shadowBlur = 14;
+      var hg = ctx.createLinearGradient(-30, 0, 34, 0);
+      hg.addColorStop(0, "#2fae6e"); hg.addColorStop(1, "#7dffb2");
+      ctx.fillStyle = hg;
+      ctx.beginPath(); ctx.ellipse(4, 0, 30, 16, 0, 0, 6.29); ctx.fill();
+      ctx.shadowBlur = 0;
+      // tail boom + fin
+      ctx.strokeStyle = "#2fae6e"; ctx.lineWidth = 7; ctx.lineCap = "round";
+      ctx.beginPath(); ctx.moveTo(-22, -2); ctx.lineTo(-56, -8); ctx.stroke();
+      ctx.fillStyle = "#ff9d6c";
+      ctx.beginPath(); ctx.moveTo(-56, -8); ctx.lineTo(-64, -24); ctx.lineTo(-52, -22); ctx.lineTo(-48, -8); ctx.closePath(); ctx.fill();
+      // tail rotor
+      var tr = Math.sin(tNow * 46 + s.phase) * 12;
+      ctx.strokeStyle = "rgba(207,230,255,0.8)"; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.moveTo(-58, -8 - tr); ctx.lineTo(-58, -8 + tr); ctx.stroke();
+      // cockpit glass
+      ctx.fillStyle = "#14204d";
+      ctx.beginPath(); ctx.ellipse(18, -4, 13, 10, 0, 0, 6.29); ctx.fill();
+      ctx.fillStyle = "rgba(108,240,255,0.75)";
+      ctx.beginPath(); ctx.ellipse(21, -7, 7, 5, -0.4, 0, 6.29); ctx.fill();
+      // skids
+      ctx.strokeStyle = "#8fa3d9"; ctx.lineWidth = 3.4;
+      ctx.beginPath(); ctx.moveTo(-16, 22); ctx.lineTo(26, 22);
+      ctx.moveTo(-8, 13); ctx.lineTo(-10, 22); ctx.moveTo(16, 13); ctx.lineTo(18, 22); ctx.stroke();
+      // main rotor (blurred disc + blades)
+      ctx.fillStyle = "rgba(207,230,255,0.16)";
+      ctx.beginPath(); ctx.ellipse(2, -24, 52, 5, 0, 0, 6.29); ctx.fill();
+      var rb = Math.cos(tNow * 40 + s.phase) * 52;
+      ctx.strokeStyle = "rgba(232,236,255,0.9)"; ctx.lineWidth = 3.6;
+      ctx.beginPath(); ctx.moveTo(2 - rb, -24); ctx.lineTo(2 + rb, -24); ctx.stroke();
+      ctx.fillStyle = "#e8ecff"; ctx.beginPath(); ctx.arc(2, -23, 4, 0, 6.29); ctx.fill();
+      ctx.strokeStyle = "#8fa3d9"; ctx.lineWidth = 4;
+      ctx.beginPath(); ctx.moveTo(2, -22); ctx.lineTo(2, -14); ctx.stroke();
+    } else if (s.type === "kite") {
+      ctx.strokeStyle = "rgba(207,230,255,0.55)"; ctx.lineWidth = 1.8;
+      ctx.beginPath(); ctx.moveTo(0, 26);
+      ctx.quadraticCurveTo(-30, 70, -58, 118 + Math.sin(tNow * 2 + s.phase) * 8); ctx.stroke();
+      ctx.shadowColor = "#b18cff"; ctx.shadowBlur = 16;
+      ctx.fillStyle = "#b18cff";
+      ctx.beginPath(); ctx.moveTo(0, -34); ctx.lineTo(24, 0); ctx.lineTo(0, 34); ctx.lineTo(-24, 0); ctx.closePath(); ctx.fill();
+      ctx.fillStyle = "#ff8cd1";
+      ctx.beginPath(); ctx.moveTo(0, -34); ctx.lineTo(24, 0); ctx.lineTo(0, 0); ctx.closePath(); ctx.fill();
+      ctx.fillStyle = "#6cf0ff";
+      ctx.beginPath(); ctx.moveTo(0, 34); ctx.lineTo(-24, 0); ctx.lineTo(0, 0); ctx.closePath(); ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.strokeStyle = "rgba(255,255,255,0.7)"; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(0, -34); ctx.lineTo(0, 34); ctx.moveTo(-24, 0); ctx.lineTo(24, 0); ctx.stroke();
+      // tail bows
+      for (var ti = 0; ti < 4; ti++) {
+        var tx = -8 - ti * 13 + Math.sin(tNow * 3.4 + s.phase + ti) * 5;
+        var ty = 44 + ti * 20;
+        ctx.fillStyle = ti % 2 ? "#ffd94d" : "#7dffb2";
+        ctx.beginPath(); ctx.moveTo(tx, ty); ctx.lineTo(tx - 9, ty - 6); ctx.lineTo(tx - 9, ty + 6); ctx.closePath(); ctx.fill();
+        ctx.beginPath(); ctx.moveTo(tx, ty); ctx.lineTo(tx + 9, ty - 6); ctx.lineTo(tx + 9, ty + 6); ctx.closePath(); ctx.fill();
+      }
+    } else if (s.type === "drone") {
+      ctx.strokeStyle = "#5a1020"; ctx.lineWidth = 5; ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.moveTo(-24, -14); ctx.lineTo(24, 14); ctx.moveTo(24, -14); ctx.lineTo(-24, 14); ctx.stroke();
+      var rp = [[-26, -16], [26, -16], [-26, 16], [26, 16]];
+      for (var di = 0; di < 4; di++) {
+        ctx.fillStyle = "rgba(255,120,120,0.22)";
+        ctx.beginPath(); ctx.ellipse(rp[di][0], rp[di][1], 15, 4.5, 0, 0, 6.29); ctx.fill();
+        var bl = Math.cos(tNow * 52 + di * 1.7) * 15;
+        ctx.strokeStyle = "rgba(255,200,200,0.9)"; ctx.lineWidth = 2.6;
+        ctx.beginPath(); ctx.moveTo(rp[di][0] - bl, rp[di][1]); ctx.lineTo(rp[di][0] + bl, rp[di][1]); ctx.stroke();
+        ctx.fillStyle = "#ff5d5d"; ctx.beginPath(); ctx.arc(rp[di][0], rp[di][1], 3.2, 0, 6.29); ctx.fill();
+      }
+      ctx.shadowColor = "#ff2222"; ctx.shadowBlur = 18;
+      ctx.fillStyle = "#c81e2e";
+      rr(-17, -11, 34, 22, 8); ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = "#2b0f08";
+      ctx.beginPath(); ctx.arc(0, 2, 8, 0, 6.29); ctx.fill();
+      var blinkOn = Math.sin(tNow * 7 + s.phase) > -0.2;
+      ctx.fillStyle = blinkOn ? "#ff2222" : "#7a1020";
+      if (blinkOn) { ctx.shadowColor = "#ff2222"; ctx.shadowBlur = 12; }
+      ctx.beginPath(); ctx.arc(0, 2, 4.6, 0, 6.29); ctx.fill(); ctx.shadowBlur = 0;
+      ctx.restore();
+      if (!mini) text("DRONE", s.x, s.y - 38, 13, "#ff8a8a");
+      ctx.save();
+    }
+    ctx.restore();
+  }
+
+  function frameState() {
+    // what would a snap right now hit? (for viewfinder colour)
+    if (S.screen !== "playing") return "idle";
+    var res = L.evaluateShot(subjects, vf.x, vf.y, S.combo);
+    return res.kind;
+  }
+
+  function drawViewfinder(tNow) {
+    var hw = L.FRAME_HW, hh = L.FRAME_HH;
+    var st = frameState();
+    var col = st === "perfect" ? "#7dffb2" : st === "good" ? "#6cf0ff" :
+      st === "drone" ? "#ff5d5d" : "rgba(232,236,255,0.92)";
+    // darken outside the frame
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, world.w, 720);
+    ctx.rect(vf.x - hw, vf.y - hh, hw * 2, hh * 2);
+    ctx.fillStyle = "rgba(4,4,18,0.34)";
+    ctx.fill("evenodd");
+    ctx.restore();
+    // inner PERFECT zone
+    ctx.strokeStyle = st === "perfect" ? "rgba(125,255,178,0.95)" : "rgba(255,255,255,0.4)";
+    ctx.lineWidth = 2; ctx.setLineDash([6, 6]);
+    ctx.strokeRect(vf.x - L.INNER_HW, vf.y - L.INNER_HH, L.INNER_HW * 2, L.INNER_HH * 2);
+    ctx.setLineDash([]);
+    // corner brackets
+    var cl = 34;
+    ctx.strokeStyle = col; ctx.lineWidth = 5; ctx.lineCap = "round";
+    ctx.shadowColor = col; ctx.shadowBlur = st === "idle" || st === "miss" ? 0 : 14;
+    var corners = [[-1, -1], [1, -1], [-1, 1], [1, 1]];
+    for (var i = 0; i < 4; i++) {
+      var cx = vf.x + corners[i][0] * hw, cy = vf.y + corners[i][1] * hh;
+      ctx.beginPath();
+      ctx.moveTo(cx - corners[i][0] * cl, cy);
+      ctx.lineTo(cx, cy);
+      ctx.lineTo(cx, cy - corners[i][1] * cl);
+      ctx.stroke();
+    }
+    ctx.shadowBlur = 0;
+    // centre reticle
+    ctx.strokeStyle = col; ctx.lineWidth = 2.6;
+    ctx.beginPath(); ctx.arc(vf.x, vf.y, 15, 0, 6.29); ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(vf.x - 26, vf.y); ctx.lineTo(vf.x - 9, vf.y);
+    ctx.moveTo(vf.x + 9, vf.y); ctx.lineTo(vf.x + 26, vf.y);
+    ctx.moveTo(vf.x, vf.y - 26); ctx.lineTo(vf.x, vf.y - 9);
+    ctx.moveTo(vf.x, vf.y + 9); ctx.lineTo(vf.x, vf.y + 26);
+    ctx.stroke();
+    ctx.fillStyle = col;
+    ctx.beginPath(); ctx.arc(vf.x, vf.y, 2.6, 0, 6.29); ctx.fill();
+    // camera readouts
+    if (Math.sin(tNow * 3.2) > -0.35) {
+      ctx.fillStyle = "#ff5d5d";
+      ctx.beginPath(); ctx.arc(vf.x - hw + 16, vf.y - hh + 17, 5, 0, 6.29); ctx.fill();
+    }
+    text("REC", vf.x - hw + 42, vf.y - hh + 17, 13, "#ffffff", "left");
+    text(st === "perfect" ? "PERFECT!" : st === "drone" ? "DRONE!" : "AF",
+      vf.x + hw - 14, vf.y - hh + 17, 13, col, "right");
+    text("ISO 400  f/2.8", vf.x - hw + 14, vf.y + hh - 15, 12, "rgba(255,255,255,0.75)", "left", 600);
+    // cooldown sweep
+    if (cooldown > 0) {
+      ctx.strokeStyle = "rgba(255,217,77,0.9)"; ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.arc(vf.x, vf.y, 23, -Math.PI / 2, -Math.PI / 2 + (1 - cooldown / L.COOLDOWN) * 6.29);
+      ctx.stroke();
+    }
+  }
+
+  function drawPolaroids() {
+    for (var i = 0; i < polaroids.length; i++) {
+      var p = polaroids[i];
+      var x = 14 + i * 62, y = 556;
+      if (x + 54 > world.w - 8) break;
+      ctx.save();
+      ctx.translate(x + 27, y + 30);
+      ctx.rotate((i % 2 ? 1 : -1) * 0.05);
+      ctx.fillStyle = "#f4f6ff";
+      ctx.shadowColor = "rgba(0,0,0,0.5)"; ctx.shadowBlur = 8;
+      rr(-27, -30, 54, 64, 4); ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = p.bad ? "#3a0d16" : "#241a4d";
+      ctx.fillRect(-22, -25, 44, 40);
+      ctx.save();
+      ctx.beginPath(); ctx.rect(-22, -25, 44, 40); ctx.clip();
+      drawSubject({ type: p.type, x: 0, y: -6, dir: 1, golden: p.golden, drone: p.bad,
+        color: p.color || "#6cf0ff", phase: 1 }, performance.now() / 1000, true);
+      ctx.restore();
+      text(p.bad ? "DRONE!" : p.golden ? "GOLDEN" : p.perfect ? "PERFECT" : "nice",
+        0, 25, 10, p.bad ? "#c81e2e" : "#3a3670");
+      ctx.restore();
+    }
+  }
+
+  function drawShutter(tNow) {
+    var r = L.shutterRect(world.w);
+    var ready = cooldown <= 0 && S.screen === "playing";
+    var pulse = shutterPulse > 0 ? 1 - shutterPulse * 0.35 : 1 + Math.sin(tNow * 3.4) * 0.02;
+    ctx.save();
+    ctx.translate(r.x + r.w / 2, r.y + r.h / 2);
+    ctx.scale(pulse, pulse);
+    ctx.shadowColor = ready ? "#ff8cd1" : "rgba(0,0,0,0)";
+    ctx.shadowBlur = ready ? 22 : 0;
+    ctx.fillStyle = ready ? "#ff5d8f" : "#6b5a78";
+    rr(-r.w / 2, -r.h / 2, r.w, r.h, 33); ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = "rgba(255,255,255,0.85)"; ctx.lineWidth = 3;
+    rr(-r.w / 2 + 4, -r.h / 2 + 4, r.w - 8, r.h - 8, 29); ctx.stroke();
+    // lens icon
+    ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.arc(-58, 0, 15, 0, 6.29); ctx.stroke();
+    ctx.beginPath(); ctx.arc(-58, 0, 6.5, 0, 6.29); ctx.stroke();
+    text("SHUTTER", 22, 1, 27, "#ffffff");
+    ctx.restore();
+  }
+
+  function draw() {
+    var tNow = performance.now() / 1000;
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    ctx.fillStyle = "#0a0618"; ctx.fillRect(0, 0, VW, VH);
+    ctx.translate(offX, offY); ctx.scale(scale, scale);
+    if (shake > 0) ctx.translate((Math.random() - 0.5) * 12 * shake, (Math.random() - 0.5) * 12 * shake);
+    var ww = world.w;
+    // dusk sky
+    var sky = ctx.createLinearGradient(0, 0, 0, 720);
+    sky.addColorStop(0, "#120b38");
+    sky.addColorStop(0.42, "#3d1a5e");
+    sky.addColorStop(0.68, "#93366b");
+    sky.addColorStop(0.86, "#e86a4e");
+    sky.addColorStop(1, "#2a1440");
+    ctx.fillStyle = sky; ctx.fillRect(0, 0, ww, 720);
+    for (var i = 0; i < stars.length; i++) {
+      ctx.globalAlpha = (0.3 + 0.45 * Math.abs(Math.sin(tNow + stars[i].tw))) * (1 - stars[i].y);
+      ctx.fillStyle = "#e8ecff";
+      ctx.beginPath(); ctx.arc(stars[i].x * ww, stars[i].y * 720, stars[i].r, 0, 6.29); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    // setting sun
+    var sunX = ww * 0.72, sunY = 512;
+    var sg = ctx.createRadialGradient(sunX, sunY, 8, sunX, sunY, 150);
+    sg.addColorStop(0, "rgba(255,214,120,0.95)");
+    sg.addColorStop(0.35, "rgba(255,140,90,0.55)");
+    sg.addColorStop(1, "rgba(255,120,90,0)");
+    ctx.fillStyle = sg;
+    ctx.beginPath(); ctx.arc(sunX, sunY, 150, 0, 6.29); ctx.fill();
+    ctx.fillStyle = "#ffd678";
+    ctx.beginPath(); ctx.arc(sunX, sunY, 44, 0, 6.29); ctx.fill();
+    // clouds
+    for (var c = 0; c < clouds.length; c++) {
+      var cl = clouds[c];
+      var cx = ((cl.x * (ww + 320) + tNow * cl.v) % (ww + 320)) - 160;
+      var cy = cl.y * 720;
+      ctx.fillStyle = "rgba(255,170,190,0.20)";
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, 74 * cl.s, 17 * cl.s, 0, 0, 6.29);
+      ctx.ellipse(cx + 44 * cl.s, cy + 6, 52 * cl.s, 13 * cl.s, 0, 0, 6.29);
+      ctx.ellipse(cx - 48 * cl.s, cy + 7, 46 * cl.s, 12 * cl.s, 0, 0, 6.29);
+      ctx.fill();
+    }
+    drawSkyline(ww, tNow);
+
+    for (var s2 = 0; s2 < subjects.length; s2++) drawSubject(subjects[s2], tNow, false);
+
+    if (S.screen !== "title") drawViewfinder(tNow);
+    drawPolaroids();
+    if (S.screen === "playing") drawShutter(tNow);
+
+    // particles + floats
+    for (var p = 0; p < particles.length; p++) {
+      var pt = particles[p];
+      ctx.globalAlpha = 1 - pt.age / pt.life;
+      ctx.fillStyle = pt.color;
+      ctx.beginPath(); ctx.arc(pt.x, pt.y, pt.r, 0, 6.29); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    for (var f = 0; f < floats.length; f++) {
+      var fo = floats[f];
+      ctx.globalAlpha = Math.max(0, 1 - fo.age / 1.15);
+      text(fo.text, fo.x, fo.y, fo.big ? 27 : 19, fo.color);
+    }
+    ctx.globalAlpha = 1;
+    if (flashT > 0) {
+      ctx.fillStyle = flashRed ? "rgba(255,60,60," + flashT * 1.1 + ")" : "rgba(255,255,255," + flashT * 2.4 + ")";
+      ctx.fillRect(0, 0, ww, 720);
+    }
+
+    // HUD
+    ctx.fillStyle = "rgba(8,5,28,0.78)"; ctx.fillRect(0, 0, ww, L.HUD_H);
+    text("SCORE " + S.score, 16, 26, 24, "#ffffff", "left");
+    text("COMBO x" + S.combo, 16, 56, 18, S.combo > 1 ? "#ff8cd1" : "#aab4e8", "left");
+    var secs = Math.ceil(S.timeLeft);
+    text(String(secs), ww / 2, 30, 36, secs <= 10 && S.screen === "playing" ? "#ff5d5d" : "#ffffff");
+    text("SHOTS " + S.shots, ww / 2, 60, 15, "#aab4e8");
+    var hearts = "";
+    for (var h = 0; h < L.MAX_HEARTS; h++) hearts += h < S.hearts ? "♥" : "♡";
+    text(hearts, ww - 16, 26, 24, "#ff8cd1", "right");
+    text(muted ? "🔇" : "🔊", ww - 16, 58, 15, "#aab4e8", "right");
+
+    if (S.screen === "title") {
+      ctx.fillStyle = "rgba(6,4,24,0.42)"; ctx.fillRect(0, L.HUD_H, ww, 720 - L.HUD_H);
+      text("NEON", ww / 2, 172, 58, "#6cf0ff");
+      text("PHOTOGRAPHER", ww / 2, 234, Math.min(54, ww / 9.6), "#ff8cd1");
+      text("Day 84 · 60 seconds of skyline snapping", ww / 2, 282, 19, "#e8ecff");
+      text("DRAG the viewfinder, tap SHUTTER to snap!", ww / 2, 326, 20, "#ffffff");
+      text("Dead-centre PERFECT 100 · in frame 50 · x combo", ww / 2, 358, 17, "#cfe6ff");
+      text("Golden eagles 5x · never shoot the red DRONE!", ww / 2, 390, 17, "#ffe98a");
+      if (S.best) text("BEST " + S.best, ww / 2, 430, 20, "#aab4e8");
+      var pulse = 1 + Math.sin(tNow * 4) * 0.05;
+      ctx.save(); ctx.translate(ww / 2, 606); ctx.scale(pulse, pulse);
+      ctx.fillStyle = "#ff5d8f"; rr(-118, -32, 236, 64, 32); ctx.fill();
+      text("TAP TO START", 0, 2, 27, "#ffffff");
+      ctx.restore();
+    } else if (S.screen === "over") {
+      ctx.fillStyle = "rgba(6,4,24,0.62)"; ctx.fillRect(0, L.HUD_H, ww, 720 - L.HUD_H);
+      text(S.hearts <= 0 ? "DRONES WIN THIS ROUND!" : "GOLDEN HOUR OVER!", ww / 2, 222, Math.min(40, ww / 12.5), "#ffd94d");
+      text("SCORE " + S.score, ww / 2, 292, 48, "#ffffff");
+      text(S.shots + " shots · " + S.perfects + " perfect · " + S.goldenShots + " golden", ww / 2, 346, 20, "#cfe6ff");
+      text(S.misses + " empty frames · " + S.droneHits + " drone photo-bombs", ww / 2, 378, 19, "#aab4e8");
+      if (S.flawless) text("FLAWLESS +500 — not one drone!", ww / 2, 416, 21, "#7dffb2");
+      text("BEST " + S.best, ww / 2, 456, 22, "#aab4e8");
+      var pulse2 = 1 + Math.sin(tNow * 4) * 0.05;
+      ctx.save(); ctx.translate(ww / 2, 552); ctx.scale(pulse2, pulse2);
+      ctx.fillStyle = "#ff5d8f"; rr(-118, -32, 236, 64, 32); ctx.fill();
+      text("TAP TO RETRY", 0, 2, 27, "#ffffff");
+      ctx.restore();
+    } else if (elapsed < 3.2) {
+      text("Frame a subject dead-centre, then SHUTTER!", ww / 2, 110, 20, "#ffe98a");
+    }
+  }
+
+  var last = performance.now();
+  function frame(now) {
+    var dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    update(dt);
+    draw();
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+  if (AUTO) setTimeout(startGame, 350);
+
+  function toWorld(cx, cy) {
+    return { x: (cx - offX) / scale, y: (cy - offY) / scale };
+  }
+  canvas.addEventListener("pointerdown", function (e) {
+    e.preventDefault();
+    var p = toWorld(e.clientX, e.clientY);
+    if (p.x > world.w - 64 && p.y < L.HUD_H) { muted = !muted; return; }
+    if (S.screen !== "playing") { startGame(); return; }
+    if (L.inShutter(p.x, p.y, world.w)) { snap(); return; }
+    pointer.down = true; pointer.x = p.x; pointer.y = p.y;
+    pointer.touch = e.pointerType === "touch";
+    vf.tx = p.x; vf.ty = p.y - (pointer.touch ? 64 : 0);
+  });
+  canvas.addEventListener("pointermove", function (e) {
+    if (!pointer.down) return;
+    var p = toWorld(e.clientX, e.clientY);
+    pointer.x = p.x; pointer.y = p.y;
+  });
+  function release() { pointer.down = false; }
+  canvas.addEventListener("pointerup", release);
+  canvas.addEventListener("pointercancel", release);
+  window.addEventListener("keydown", function (e) {
+    var k = e.key.toLowerCase();
+    if (k === "arrowleft" || k === "a") keys.left = true;
+    if (k === "arrowright" || k === "d") keys.right = true;
+    if (k === "arrowup" || k === "w") keys.up = true;
+    if (k === "arrowdown" || k === "s") keys.down = true;
+    if (k === "m") muted = !muted;
+    if (k === " " && S.screen === "playing") snap();
+    else if ((k === " " || k === "enter") && S.screen !== "playing") startGame();
+    if (k.indexOf("arrow") === 0 || k === " ") e.preventDefault();
+  });
+  window.addEventListener("keyup", function (e) {
+    var k = e.key.toLowerCase();
+    if (k === "arrowleft" || k === "a") keys.left = false;
+    if (k === "arrowright" || k === "d") keys.right = false;
+    if (k === "arrowup" || k === "w") keys.up = false;
+    if (k === "arrowdown" || k === "s") keys.down = false;
+  });
+
+  window.__game = {
+    state: function () {
+      return { screen: S.screen, score: S.score, best: S.best, combo: S.combo, chain: S.chain,
+        hearts: S.hearts, timeLeft: Math.round(S.timeLeft * 10) / 10,
+        elapsed: Math.round(elapsed * 10) / 10, shots: S.shots,
+        perfects: S.perfects, goldenShots: S.goldenShots, misses: S.misses,
+        droneHits: S.droneHits, subjectCount: subjects.length,
+        subjects: subjects.map(function (s) {
+          return { type: s.type, x: Math.round(s.x), y: Math.round(s.y),
+            golden: s.golden, drone: s.drone };
+        }),
+        viewfinder: { x: Math.round(vf.x), y: Math.round(vf.y) },
+        cooldown: Math.round(cooldown * 100) / 100,
+        flash: Math.round(flashT * 100) / 100,
+        polaroids: polaroids.length,
+        worldW: world.w, flawless: S.flawless };
+    },
+    start: startGame,
+    snap: snap,
+    setChain: function (n) { S.chain = n; S.combo = L.comboForChain(n); },
+    placeViewfinder: function (x, y) { vf.x = x; vf.y = y; vf.tx = x; vf.ty = y; },
+    clearSubjects: function () { subjects = []; },
+    spawnSubject: function (type, x, y, vx, vy, golden) {
+      return spawnSubject(type || "bird", x, y, vx === undefined ? 0 : vx,
+        vy === undefined ? 0 : vy, !!golden, false);
+    },
+    spawnDrone: function (x, y, vx) {
+      return spawnSubject("drone", x, y, vx === undefined ? 0 : vx, 0, false, true);
+    },
+    clearCooldown: function () { cooldown = 0; },
+    setCooldown: function (s) { cooldown = s; },
+    setTimeLeft: function (s) { elapsed = L.GAME_TIME - s; S.timeLeft = s; }
+  };
+})();
+</script>
+</body>
+</html>
