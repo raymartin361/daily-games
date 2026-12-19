@@ -1,0 +1,832 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Neon Gardener — Day 85</title>
+<meta name="description" content="Neon Gardener — 60 seconds of neon gardening! Drag the watering can over dry sprouts to bloom them for 100 x combo. Golden flowers pay 5x — never water the red thorn weeds!">
+<script data-goatcounter="https://raymartin.goatcounter.com/count" async src="//gc.zgo.at/count.js"></script>
+<style>
+html,body{overflow:hidden;position:fixed;width:100%;overscroll-behavior:none}
+html,body{height:100%;margin:0;padding:0;background:#07131f;touch-action:none;-webkit-user-select:none;user-select:none;font-family:'Segoe UI',system-ui,sans-serif}
+#c{position:fixed;inset:0;display:block;touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+/* Neon Gardener — Day 85. A 60-second neon gardening game.
+   DRAG the watering can (arrows/WASD too) so its stream falls on dry
+   sprouts: keep watering until they BLOOM for 100 x combo. Chain 4
+   blooms to raise the combo x1->x5. Every 6th sprout is a GOLDEN
+   flower worth 5x. Sprouts left dry too long WILT and reset the combo.
+   Red THORN WEEDS sprout too — water one and it grows, costing a
+   heart (3). Flawless (no weed watered) +500. Best score saved.
+   M mutes. */
+if (typeof document !== "undefined") {
+  document.addEventListener("touchmove", function (e) { e.preventDefault(); }, { passive: false });
+}
+
+//LOGIC-START
+var GardenerLogic = (function () {
+  var W = 480, H = 720;
+  var GAME_TIME = 60, MAX_HEARTS = 3;
+  var HUD_H = 76;
+  var BLOOM_POINTS = 100;
+  var GOLD_EVERY = 6;
+  var FLAWLESS_BONUS = 500;
+  var NEED = 1.1;                 // seconds of watering to bloom
+  var WEED_NEED = 0.55;           // seconds of watering that grows a weed
+  var STREAM_HALF = 46;           // stream half-width px
+  var SPOUT_DX = -44;             // stream x relative to can centre
+  var CAN_SPEED = 1150;           // can chase speed px/s
+  var ROWS = [320, 455, 590];     // soil row y positions
+  var FLOWER_COLORS = ["#ff8cd1", "#6cf0ff", "#b18cff", "#ff9d6c", "#7dffb2", "#ff6c8c"];
+
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  function computeWorld(vw) {
+    var w = Math.round(vw * 0.92);
+    if (w < 480) w = 480;
+    if (w > 1120) w = 1120;
+    return { w: w, h: 720 };
+  }
+  function makeState() {
+    return { screen: "title", score: 0, best: 0, combo: 1, chain: 0,
+      blooms: 0, goldenBlooms: 0, wilts: 0, weedHits: 0,
+      hearts: MAX_HEARTS, timeLeft: GAME_TIME, flawless: false };
+  }
+  function comboForChain(chain) {
+    var c = 1 + Math.floor(chain / 4);
+    return c > 5 ? 5 : c;
+  }
+  function isGoldenSpawn(n) { return n > 0 && n % GOLD_EVERY === 0; }
+  function scorePoints(base, combo, golden) {
+    return base * combo * (golden ? 5 : 1);
+  }
+  function streamX(canX) { return canX + SPOUT_DX; }
+  // A plant is watered when the stream column falls on it from above.
+  function inStream(px, py, canX, canY) {
+    return Math.abs(px - streamX(canX)) <= STREAM_HALF && py > canY + 30;
+  }
+  // Growth after watering dt seconds (growth 0..1, blooms at 1).
+  function waterGrowth(growth, dt) {
+    return clamp(growth + dt / NEED, 0, 1);
+  }
+  function decayGrowth(growth, dt) {
+    return clamp(growth - dt * 0.03, 0, 1);
+  }
+  function weedGrown(wateredSeconds) { return wateredSeconds >= WEED_NEED; }
+  function flawlessBonus(weedHits, blooms) {
+    return (weedHits === 0 && blooms > 0) ? FLAWLESS_BONUS : 0;
+  }
+  function timeLeftAt(elapsed) { return Math.max(0, GAME_TIME - elapsed); }
+  function spawnIntervalAt(t) { return 1.15 - 0.4 * (clamp(t, 0, GAME_TIME) / GAME_TIME); }
+  function weedIntervalAt(t) { return 8.5 - 2.5 * (clamp(t, 0, GAME_TIME) / GAME_TIME); }
+  function dryTimeAt(t) { return 10 - 2.5 * (clamp(t, 0, GAME_TIME) / GAME_TIME); }
+  function maxPlantsAt(ww) { return ww < 680 ? 6 : (ww < 950 ? 8 : 10); }
+  function clampCan(x, y, ww) {
+    return { x: clamp(x, 70, ww - 40), y: clamp(y, HUD_H + 56, 560) };
+  }
+  // Soil slots: 3 rows, columns spread across the world width.
+  function slotsFor(ww) {
+    var cols = Math.max(4, Math.floor((ww - 90) / 96) + 1);
+    var slots = [];
+    for (var r = 0; r < ROWS.length; r++) {
+      for (var c = 0; c < cols; c++) {
+        var x = cols === 1 ? ww / 2 : 62 + (ww - 124) * (c / (cols - 1));
+        slots.push({ x: Math.round(x), y: ROWS[r], row: r, col: c });
+      }
+    }
+    return slots;
+  }
+  function dist(ax, ay, bx, by) {
+    var dx = ax - bx, dy = ay - by;
+    return Math.sqrt(dx * dx + dy * dy);
+  }
+  function stepToward(x, y, tx, ty, speed, dt) {
+    var d = dist(x, y, tx, ty);
+    if (d === 0) return { x: x, y: y, arrived: true };
+    var step = speed * dt;
+    if (step >= d) return { x: tx, y: ty, arrived: true };
+    return { x: x + (tx - x) / d * step, y: y + (ty - y) / d * step, arrived: false };
+  }
+  return { W: W, H: H, GAME_TIME: GAME_TIME, MAX_HEARTS: MAX_HEARTS,
+    HUD_H: HUD_H, BLOOM_POINTS: BLOOM_POINTS, GOLD_EVERY: GOLD_EVERY,
+    FLAWLESS_BONUS: FLAWLESS_BONUS, NEED: NEED, WEED_NEED: WEED_NEED,
+    STREAM_HALF: STREAM_HALF, SPOUT_DX: SPOUT_DX, CAN_SPEED: CAN_SPEED,
+    ROWS: ROWS, FLOWER_COLORS: FLOWER_COLORS,
+    clamp: clamp, computeWorld: computeWorld, makeState: makeState,
+    comboForChain: comboForChain, isGoldenSpawn: isGoldenSpawn,
+    scorePoints: scorePoints, streamX: streamX, inStream: inStream,
+    waterGrowth: waterGrowth, decayGrowth: decayGrowth,
+    weedGrown: weedGrown, flawlessBonus: flawlessBonus,
+    timeLeftAt: timeLeftAt, spawnIntervalAt: spawnIntervalAt,
+    weedIntervalAt: weedIntervalAt, dryTimeAt: dryTimeAt,
+    maxPlantsAt: maxPlantsAt, clampCan: clampCan, slotsFor: slotsFor,
+    dist: dist, stepToward: stepToward };
+})();
+if (typeof window !== "undefined") window.GardenerLogic = GardenerLogic;
+//LOGIC-END
+
+(function () {
+  if (typeof document === "undefined") return;
+  var L = GardenerLogic;
+  var canvas = document.getElementById("c");
+  var ctx = canvas.getContext("2d");
+  var VW = 0, VH = 0, DPR = 1;
+  var world = { w: 480, h: 720 };
+  var scale = 1, offX = 0, offY = 0;
+
+  function resize() {
+    VW = window.innerWidth; VH = window.innerHeight;
+    DPR = Math.min(window.devicePixelRatio || 1, 3);
+    canvas.width = Math.round(VW * DPR);
+    canvas.height = Math.round(VH * DPR);
+    canvas.style.width = VW + "px";
+    canvas.style.height = VH + "px";
+    world = L.computeWorld(VW);
+    scale = Math.min(VW / world.w, VH / world.h);
+    offX = (VW - world.w * scale) / 2;
+    offY = (VH - world.h * scale) / 2;
+  }
+  window.addEventListener("resize", resize);
+  window.addEventListener("orientationchange", resize);
+  resize();
+
+  var AUTO = /[?&]auto=1/.test(location.search);
+  var S = L.makeState();
+  try { S.best = parseInt(localStorage.getItem("neon_gardener_best") || "0", 10) || 0; } catch (e) {}
+
+  var can = { x: 284, y: 190, tx: 284, ty: 190, tilt: 0 };
+  var plants = [], floats = [], particles = [], drops = [];
+  var spawnSeq = 0, elapsed = 0, shake = 0, overAtWall = 0;
+  var spawnTimer = 0.5, weedTimer = 7, dropTimer = 0;
+  var pointer = { down: false };
+  var keys = {};
+  var muted = false, audio = null;
+  var stars = [];
+  for (var si = 0; si < 90; si++) stars.push({ x: Math.random(), y: Math.random() * 0.36, r: Math.random() * 1.5 + 0.4, tw: Math.random() * 6.28 });
+  var fireflies = [];
+  for (var fi = 0; fi < 16; fi++) fireflies.push({ x: Math.random(), y: 0.3 + Math.random() * 0.55, p: Math.random() * 6.28, s: 0.5 + Math.random() });
+
+  function beep(freq, dur, type, vol, slide) {
+    if (muted) return;
+    try {
+      if (!audio) audio = new (window.AudioContext || window.webkitAudioContext)();
+      if (audio.state === "suspended") audio.resume();
+      var o = audio.createOscillator(), g = audio.createGain();
+      o.type = type || "sine"; o.frequency.value = freq;
+      if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(40, freq + slide), audio.currentTime + dur);
+      g.gain.setValueAtTime(vol || 0.12, audio.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + dur);
+      o.connect(g); g.connect(audio.destination);
+      o.start(); o.stop(audio.currentTime + dur);
+    } catch (e) {}
+  }
+  function buzz(ms) { if (navigator.vibrate) try { navigator.vibrate(ms || 25); } catch (e) {} }
+  function bloomSfx(combo, golden) {
+    var base = 620 + combo * 90;
+    beep(base, 0.12, "sine", 0.11, 220);
+    setTimeout(function () { beep(base * 1.335, 0.14, "sine", 0.1, 160); }, 70);
+    if (golden) setTimeout(function () { beep(1760, 0.22, "triangle", 0.12, 420); }, 150);
+  }
+
+  function addFloat(x, y, text, color, big) {
+    var m = big ? 120 : 84;
+    floats.push({ x: L.clamp(x, m, Math.max(m, world.w - m)), y: y, text: text, color: color, age: 0, big: !!big });
+  }
+  function burst(x, y, color, n, up) {
+    for (var i = 0; i < n; i++) {
+      var a = Math.random() * Math.PI * 2, sp = 40 + Math.random() * 150;
+      particles.push({ x: x, y: y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - (up || 60),
+        age: 0, life: 0.45 + Math.random() * 0.55, color: color, r: 2 + Math.random() * 3.5 });
+    }
+  }
+
+  function makePlant(x, y, opts) {
+    opts = opts || {};
+    var p = {
+      x: x, y: y, weed: !!opts.weed, golden: !!opts.golden,
+      growth: opts.growth || 0, dry: L.dryTimeAt(elapsed), dryMax: L.dryTimeAt(elapsed),
+      wateredSecs: 0, watering: false, state: opts.state || "sprout",
+      stateT: 0, age: 0, phase: Math.random() * 6.28,
+      color: opts.golden ? "#ffd94d" :
+        L.FLOWER_COLORS[Math.floor(Math.random() * L.FLOWER_COLORS.length)]
+    };
+    plants.push(p);
+    return p;
+  }
+  function emptySlots() {
+    return L.slotsFor(world.w).filter(function (s) {
+      for (var i = 0; i < plants.length; i++) {
+        if (Math.abs(plants[i].x - s.x) < 44 && plants[i].y === s.y) return false;
+      }
+      return true;
+    });
+  }
+  function activeCount() {
+    var n = 0;
+    for (var i = 0; i < plants.length; i++) if (plants[i].state === "sprout") n++;
+    return n;
+  }
+  function spawnNext() {
+    var slots = emptySlots();
+    if (!slots.length) return null;
+    spawnSeq++;
+    var s = slots[Math.floor(Math.random() * slots.length)];
+    if (L.isGoldenSpawn(spawnSeq)) {
+      var g = makePlant(s.x, s.y, { golden: true });
+      addFloat(world.w / 2, 116, "GOLDEN FLOWER!", "#ffd94d", true);
+      beep(1320, 0.14, "sine", 0.09, 300);
+      return g;
+    }
+    return makePlant(s.x, s.y, {});
+  }
+  function spawnWeed() {
+    var slots = emptySlots();
+    if (!slots.length) return null;
+    var s = slots[Math.floor(Math.random() * slots.length)];
+    var w = makePlant(s.x, s.y, { weed: true });
+    w.dry = w.dryMax = 9;
+    addFloat(world.w / 2, 116, "THORN WEED — DON'T WATER IT!", "#ff5d5d", true);
+    beep(280, 0.18, "sawtooth", 0.07, 140);
+    return w;
+  }
+  function decorate() {
+    plants = [];
+    var slots = L.slotsFor(world.w);
+    for (var i = 0; i < slots.length; i += 2) {
+      makePlant(slots[i].x, slots[i].y, { state: "bloomed", growth: 1, golden: i === 4 });
+    }
+  }
+  decorate();
+
+  function startGame() {
+    var best = S.best;
+    S = L.makeState(); S.best = best; S.screen = "playing";
+    plants = []; floats = []; particles = []; drops = [];
+    spawnSeq = 0; elapsed = 0; shake = 0;
+    spawnTimer = 0.9; weedTimer = 7.5;
+    can.x = can.tx = world.w / 2 + 44; can.y = can.ty = 185;
+    // opening bed: 4 sprouts, one nearly ready so the first bloom is quick
+    var slots = L.slotsFor(world.w);
+    var picks = [1, 5, 8, 11];
+    for (var i = 0; i < picks.length; i++) {
+      var s = slots[picks[i] % slots.length];
+      spawnSeq++;
+      makePlant(s.x, s.y, { growth: i === 0 ? 0.55 : 0.12 * i });
+    }
+  }
+  function endGame() {
+    if (S.screen !== "playing") return;
+    var bonus = L.flawlessBonus(S.weedHits, S.blooms);
+    S.flawless = bonus > 0;
+    S.score += bonus;
+    S.screen = "over"; overAtWall = performance.now();
+    if (S.score > S.best) {
+      S.best = S.score;
+      try { localStorage.setItem("neon_gardener_best", String(S.best)); } catch (e) {}
+    }
+    if (bonus) addFloat(world.w / 2, 250, "FLAWLESS GARDEN +500", "#7dffb2", true);
+    beep(880, 0.2, "triangle", 0.11, -200);
+    setTimeout(function () { beep(1174, 0.26, "triangle", 0.11, 120); }, 160);
+  }
+
+  function bloom(p) {
+    var combo = L.comboForChain(S.chain);
+    var pts = L.scorePoints(L.BLOOM_POINTS, combo, p.golden);
+    S.score += pts; S.chain++; S.combo = L.comboForChain(S.chain);
+    S.blooms++; if (p.golden) S.goldenBlooms++;
+    p.state = "bloomed"; p.stateT = 0; p.growth = 1;
+    addFloat(p.x, p.y - 96, (p.golden ? "GOLDEN +" : "+") + pts, p.golden ? "#ffd94d" : "#7dffb2", p.golden);
+    burst(p.x, p.y - 62, p.color, p.golden ? 30 : 18, 90);
+    bloomSfx(combo, p.golden); buzz(p.golden ? 45 : 22);
+  }
+  function wilt(p) {
+    S.wilts++; S.chain = 0; S.combo = 1;
+    p.state = "wilted"; p.stateT = 0;
+    addFloat(p.x, p.y - 84, "WILTED!", "#ff9d6c", false);
+    burst(p.x, p.y - 40, "#8a7a5c", 8, 20);
+    beep(340, 0.2, "triangle", 0.09, -160);
+  }
+  function weedHit(p) {
+    S.weedHits++; S.hearts--; S.chain = 0; S.combo = 1;
+    p.state = "weedgrown"; p.stateT = 0; shake = 9;
+    addFloat(p.x, p.y - 96, "OUCH! -1 ♥", "#ff5d5d", true);
+    burst(p.x, p.y - 50, "#ff5d5d", 22, 70);
+    beep(190, 0.3, "sawtooth", 0.12, -80); buzz(90);
+    if (S.hearts <= 0) endGame();
+  }
+
+  function autoTarget() {
+    var best = null, bestScore = 1e9;
+    for (var i = 0; i < plants.length; i++) {
+      var p = plants[i];
+      if (p.weed || p.state !== "sprout") continue;
+      var danger = false;
+      for (var j = 0; j < plants.length; j++) {
+        var w = plants[j];
+        if (w.weed && w.state === "sprout" && Math.abs(w.x - p.x) <= L.STREAM_HALF && w.y > p.y - 170) danger = true;
+      }
+      var score = p.dry + (danger ? 100 : 0) - p.growth * 2;
+      if (score < bestScore) { bestScore = score; best = p; }
+    }
+    if (best) {
+      var t = L.clampCan(best.x - L.SPOUT_DX, best.y - 165, world.w);
+      can.tx = t.x; can.ty = t.y;
+    }
+  }
+
+  function update(dt) {
+    // particles / floats / drops always animate
+    var i, p;
+    for (i = particles.length - 1; i >= 0; i--) {
+      p = particles[i]; p.age += dt;
+      p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 260 * dt;
+      if (p.age > p.life) particles.splice(i, 1);
+    }
+    for (i = floats.length - 1; i >= 0; i--) {
+      floats[i].age += dt; floats[i].y -= 34 * dt;
+      if (floats[i].age > 1.25) floats.splice(i, 1);
+    }
+    for (i = drops.length - 1; i >= 0; i--) {
+      drops[i].y += drops[i].v * dt;
+      if (drops[i].y > 648) drops.splice(i, 1);
+    }
+    if (shake > 0) shake = Math.max(0, shake - dt * 26);
+
+    if (S.screen !== "playing") {
+      can.y = 185 + Math.sin(performance.now() / 700) * 7;
+      can.x = world.w / 2 + 44 + Math.sin(performance.now() / 1400) * 26;
+      return;
+    }
+
+    elapsed += dt;
+    S.timeLeft = L.timeLeftAt(elapsed);
+    if (S.timeLeft <= 0) { endGame(); return; }
+
+    if (AUTO) autoTarget();
+    // keyboard steering
+    var kx = (keys.ArrowRight || keys.d ? 1 : 0) - (keys.ArrowLeft || keys.a ? 1 : 0);
+    var ky = (keys.ArrowDown || keys.s ? 1 : 0) - (keys.ArrowUp || keys.w ? 1 : 0);
+    if (kx || ky) {
+      var kt = L.clampCan(can.tx + kx * 520 * dt, can.ty + ky * 520 * dt, world.w);
+      can.tx = kt.x; can.ty = kt.y;
+    }
+    var prevX = can.x;
+    var step = L.stepToward(can.x, can.y, can.tx, can.ty, L.CAN_SPEED, dt);
+    can.x = step.x; can.y = step.y;
+    can.tilt = L.clamp((can.x - prevX) * 0.004, -0.22, 0.22);
+
+    // water drops from the spout
+    dropTimer -= dt;
+    if (dropTimer <= 0) {
+      dropTimer = 0.016;
+      drops.push({ x: L.streamX(can.x) + (Math.random() - 0.5) * 52,
+        y: can.y + 34, v: 430 + Math.random() * 140 });
+    }
+
+    // spawns
+    spawnTimer -= dt;
+    if (spawnTimer <= 0) {
+      spawnTimer = L.spawnIntervalAt(elapsed);
+      if (activeCount() < L.maxPlantsAt(world.w)) spawnNext();
+    }
+    weedTimer -= dt;
+    if (weedTimer <= 0) {
+      weedTimer = L.weedIntervalAt(elapsed);
+      spawnWeed();
+    }
+
+    // plants
+    for (i = plants.length - 1; i >= 0; i--) {
+      p = plants[i]; p.age += dt; p.stateT += dt;
+      if (p.state === "bloomed" || p.state === "wilted" || p.state === "weedgrown") {
+        if (p.stateT > 1.5) plants.splice(i, 1);
+        continue;
+      }
+      p.watering = L.inStream(p.x, p.y, can.x, can.y);
+      if (p.weed) {
+        if (p.watering) {
+          p.wateredSecs += dt;
+          p.growth = L.clamp(p.wateredSecs / L.WEED_NEED, 0, 1);
+          if (L.weedGrown(p.wateredSecs)) weedHit(p);
+        } else {
+          p.wateredSecs = Math.max(0, p.wateredSecs - dt * 0.5);
+          p.growth = L.clamp(p.wateredSecs / L.WEED_NEED, 0, 1);
+        }
+        p.dry -= dt;
+        if (p.dry <= 0 && p.state === "sprout") plants.splice(i, 1); // weed withers away
+        continue;
+      }
+      if (p.watering) {
+        p.growth = L.waterGrowth(p.growth, dt);
+        p.dry = Math.min(p.dryMax, p.dry + dt * 2.2);
+        if (Math.random() < dt * 14) {
+          particles.push({ x: p.x + (Math.random() - 0.5) * 44, y: p.y - 26 - Math.random() * 30,
+            vx: (Math.random() - 0.5) * 60, vy: -40 - Math.random() * 50,
+            age: 0, life: 0.4, color: "#6cf0ff", r: 1.8 });
+        }
+        if (p.growth >= 1) bloom(p);
+      } else {
+        p.growth = L.decayGrowth(p.growth, dt);
+        p.dry -= dt;
+        if (p.dry <= 0) wilt(p);
+      }
+    }
+  }
+
+  // ---------- drawing ----------
+  function rr(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+  function text(str, x, y, size, color, align, weight) {
+    ctx.font = (weight || 800) + " " + size + "px 'Segoe UI',system-ui,sans-serif";
+    ctx.textAlign = align || "center"; ctx.textBaseline = "middle";
+    ctx.fillStyle = color; ctx.fillText(str, x, y);
+  }
+  function prand(n) { var v = Math.sin(n * 127.1 + 311.7) * 43758.5453; return v - Math.floor(v); }
+
+  function drawBackground(now) {
+    var g = ctx.createLinearGradient(0, 0, 0, 720);
+    g.addColorStop(0, "#0a1a3a"); g.addColorStop(0.42, "#123a4d");
+    g.addColorStop(0.72, "#14532d"); g.addColorStop(1, "#0b2e1a");
+    ctx.fillStyle = g; ctx.fillRect(0, 0, world.w, 720);
+    var i;
+    for (i = 0; i < stars.length; i++) {
+      var s = stars[i];
+      ctx.globalAlpha = 0.45 + 0.4 * Math.sin(now / 900 + s.tw);
+      ctx.fillStyle = "#e8ecff";
+      ctx.beginPath(); ctx.arc(s.x * world.w, 84 + s.y * 720, s.r, 0, 6.29); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    // moon
+    var mx = world.w - 74, my = 138;
+    ctx.fillStyle = "rgba(255,240,190,0.16)";
+    ctx.beginPath(); ctx.arc(mx, my, 46, 0, 6.29); ctx.fill();
+    ctx.fillStyle = "#fff3c4";
+    ctx.beginPath(); ctx.arc(mx, my, 27, 0, 6.29); ctx.fill();
+    ctx.fillStyle = "#123a4d";
+    ctx.beginPath(); ctx.arc(mx + 13, my - 7, 23, 0, 6.29); ctx.fill();
+    // hills
+    ctx.fillStyle = "#0e3d2e";
+    ctx.beginPath(); ctx.moveTo(0, 286);
+    for (var x = 0; x <= world.w; x += 40) ctx.lineTo(x, 268 + Math.sin(x / 130) * 18);
+    ctx.lineTo(world.w, 720); ctx.lineTo(0, 720); ctx.closePath(); ctx.fill();
+    // fence
+    ctx.fillStyle = "#2b1d4d";
+    for (var fx = 8; fx < world.w; fx += 46) {
+      ctx.fillRect(fx, 238, 9, 52);
+      ctx.beginPath(); ctx.moveTo(fx, 238); ctx.lineTo(fx + 4.5, 228); ctx.lineTo(fx + 9, 238); ctx.closePath(); ctx.fill();
+    }
+    ctx.fillRect(0, 252, world.w, 6); ctx.fillRect(0, 272, world.w, 6);
+    // soil rows
+    for (var r = 0; r < L.ROWS.length; r++) {
+      var y = L.ROWS[r];
+      ctx.fillStyle = r % 2 ? "#3a2417" : "#452b1a";
+      rr(14, y - 12, world.w - 28, 44, 20); ctx.fill();
+      ctx.fillStyle = "rgba(125,255,178,0.20)";
+      rr(14, y - 12, world.w - 28, 7, 4); ctx.fill();
+      ctx.fillStyle = "rgba(0,0,0,0.28)";
+      for (var d = 0; d < 26; d++) {
+        var dx = 30 + prand(r * 91 + d * 7) * (world.w - 60);
+        var dy = y - 2 + prand(r * 57 + d * 13) * 26;
+        ctx.beginPath(); ctx.ellipse(dx, dy, 5, 2.6, 0, 0, 6.29); ctx.fill();
+      }
+      // grass tufts
+      ctx.strokeStyle = "#2fae6b"; ctx.lineWidth = 2.4; ctx.lineCap = "round";
+      for (var t = 0; t < 18; t++) {
+        var tx = 26 + prand(r * 131 + t * 17) * (world.w - 52);
+        var sway = Math.sin(now / 800 + tx) * 2;
+        ctx.beginPath();
+        ctx.moveTo(tx, y - 8); ctx.lineTo(tx - 4 + sway, y - 20);
+        ctx.moveTo(tx + 5, y - 8); ctx.lineTo(tx + 8 + sway, y - 18);
+        ctx.stroke();
+      }
+    }
+    // fireflies
+    for (i = 0; i < fireflies.length; i++) {
+      var f = fireflies[i];
+      var fx2 = f.x * world.w + Math.sin(now / 1300 * f.s + f.p) * 22;
+      var fy2 = f.y * 720 + Math.cos(now / 1100 * f.s + f.p) * 14;
+      ctx.globalAlpha = 0.35 + 0.55 * Math.abs(Math.sin(now / 700 + f.p));
+      ctx.fillStyle = "#ffe98a";
+      ctx.beginPath(); ctx.arc(fx2, fy2, 2.4, 0, 6.29); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawPlant(p, now) {
+    var sway = Math.sin(now / 650 + p.phase) * 3;
+    if (p.weed) {
+      var h = 34 + p.growth * 46 + (p.state === "weedgrown" ? 26 : 0);
+      ctx.strokeStyle = "#5c1030"; ctx.lineWidth = 7; ctx.lineCap = "round";
+      ctx.beginPath(); ctx.moveTo(p.x, p.y);
+      ctx.quadraticCurveTo(p.x + sway, p.y - h * 0.55, p.x + sway * 1.6, p.y - h); ctx.stroke();
+      // thorn spikes
+      ctx.fillStyle = "#ff5d5d";
+      for (var i = 0; i < 6; i++) {
+        var ty = p.y - 10 - i * (h / 6.5);
+        var tx = p.x + sway * (i / 6) * 1.4;
+        var dir = i % 2 ? 1 : -1;
+        ctx.beginPath();
+        ctx.moveTo(tx, ty); ctx.lineTo(tx + dir * (15 + p.growth * 8), ty - 7); ctx.lineTo(tx, ty - 13);
+        ctx.closePath(); ctx.fill();
+      }
+      // angry bud
+      var bx = p.x + sway * 1.6, by = p.y - h - 8;
+      ctx.fillStyle = p.watering ? "#ff2222" : "#c2183f";
+      ctx.beginPath(); ctx.arc(bx, by, 13 + p.growth * 6, 0, 6.29); ctx.fill();
+      ctx.fillStyle = "#fff";
+      ctx.beginPath(); ctx.arc(bx - 4.5, by - 2, 2.6, 0, 6.29); ctx.arc(bx + 4.5, by - 2, 2.6, 0, 6.29); ctx.fill();
+      ctx.strokeStyle = "#2b0512"; ctx.lineWidth = 2.4;
+      ctx.beginPath(); ctx.moveTo(bx - 8, by - 8); ctx.lineTo(bx - 2, by - 4);
+      ctx.moveTo(bx + 8, by - 8); ctx.lineTo(bx + 2, by - 4); ctx.stroke();
+      if (p.state === "sprout") text("THORN!", p.x, p.y + 26, 13, "#ff8a8a");
+      return;
+    }
+    var wilted = p.state === "wilted";
+    var droop = wilted ? 16 : (p.dry < 3 && p.state === "sprout" ? (3 - p.dry) * 4 : 0);
+    var stemH = 26 + p.growth * 44;
+    var topX = p.x + sway + droop, topY = p.y - stemH + droop * 0.7;
+    ctx.strokeStyle = wilted ? "#8a7a5c" : "#2fae6b";
+    ctx.lineWidth = 5; ctx.lineCap = "round";
+    ctx.beginPath(); ctx.moveTo(p.x, p.y);
+    ctx.quadraticCurveTo(p.x + sway * 0.4, p.y - stemH * 0.55, topX, topY); ctx.stroke();
+    // leaves
+    ctx.fillStyle = wilted ? "#9a8a68" : "#3ddc84";
+    var leafS = 10 + p.growth * 9;
+    ctx.save(); ctx.translate(p.x + sway * 0.3, p.y - stemH * 0.42); ctx.rotate(-0.7 + droop * 0.02);
+    ctx.beginPath(); ctx.ellipse(-leafS * 0.7, 0, leafS, leafS * 0.42, 0, 0, 6.29); ctx.fill(); ctx.restore();
+    ctx.save(); ctx.translate(p.x + sway * 0.55, p.y - stemH * 0.62); ctx.rotate(0.7 + droop * 0.02);
+    ctx.beginPath(); ctx.ellipse(leafS * 0.7, 0, leafS, leafS * 0.42, 0, 0, 6.29); ctx.fill(); ctx.restore();
+
+    if (p.state === "bloomed" || p.growth > 0.72) {
+      var open = p.state === "bloomed" ? 1 : (p.growth - 0.72) / 0.28;
+      var pr = (p.golden ? 17 : 14) * (0.45 + 0.55 * open);
+      if (p.golden) {
+        ctx.fillStyle = "rgba(255,217,77,0.22)";
+        ctx.beginPath(); ctx.arc(topX, topY, pr + 17 + Math.sin(now / 300) * 3, 0, 6.29); ctx.fill();
+      }
+      for (var k = 0; k < 6; k++) {
+        var a = k * Math.PI / 3 + now / 2400 + p.phase;
+        ctx.save(); ctx.translate(topX, topY); ctx.rotate(a);
+        ctx.fillStyle = wilted ? "#b8a888" : p.color;
+        ctx.beginPath(); ctx.ellipse(pr, 0, pr, pr * 0.55, 0, 0, 6.29); ctx.fill();
+        ctx.restore();
+      }
+      ctx.fillStyle = p.golden ? "#fff3c4" : "#ffe98a";
+      ctx.beginPath(); ctx.arc(topX, topY, pr * 0.52, 0, 6.29); ctx.fill();
+      ctx.fillStyle = "#7a4a12";
+      ctx.beginPath(); ctx.arc(topX, topY, pr * 0.2, 0, 6.29); ctx.fill();
+      if (p.golden && p.state === "sprout") text("★", topX, topY - pr - 16, 20, "#ffd94d");
+    } else {
+      // bud
+      var br = 8 + p.growth * 8;
+      ctx.fillStyle = wilted ? "#b8a888" : p.color;
+      ctx.beginPath(); ctx.ellipse(topX, topY - br * 0.4, br * 0.72, br, droop * 0.02, 0, 6.29); ctx.fill();
+      ctx.fillStyle = "rgba(255,255,255,0.35)";
+      ctx.beginPath(); ctx.ellipse(topX - br * 0.25, topY - br * 0.7, br * 0.2, br * 0.42, -0.3, 0, 6.29); ctx.fill();
+      if (p.golden) text("★", topX, topY - br - 15, 19, "#ffd94d");
+    }
+    // dryness / growth meter
+    if (p.state === "sprout") {
+      var mw = 52, mx = p.x - mw / 2, my = p.y + 20;
+      ctx.fillStyle = "rgba(0,0,0,0.45)"; rr(mx, my, mw, 8, 4); ctx.fill();
+      var frac = L.clamp(p.dry / p.dryMax, 0, 1);
+      ctx.fillStyle = p.watering ? "#6cf0ff" : (frac < 0.3 ? "#ff5d5d" : "#3ddc84");
+      if (frac > 0.02) { rr(mx, my, mw * frac, 8, 4); ctx.fill(); }
+      if (p.dry < 3 && !p.watering && Math.floor(now / 260) % 2 === 0) {
+        text("💧", p.x, p.y - stemH - 30, 19, "#6cf0ff");
+      }
+    }
+  }
+
+  function drawCan(now) {
+    var sx = L.streamX(can.x);
+    if (S.screen === "playing") {
+      // stream guide + splash target ring
+      ctx.strokeStyle = "rgba(108,240,255,0.30)"; ctx.lineWidth = 2;
+      ctx.setLineDash([5, 8]);
+      ctx.beginPath(); ctx.moveTo(sx, can.y + 40); ctx.lineTo(sx, 646); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.strokeStyle = "rgba(108,240,255,0.55)"; ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.ellipse(sx, 640, L.STREAM_HALF, 9, 0, 0, 6.29); ctx.stroke();
+      // droplets
+      ctx.strokeStyle = "rgba(140,225,255,0.85)"; ctx.lineWidth = 2.6; ctx.lineCap = "round";
+      ctx.beginPath();
+      for (var i = 0; i < drops.length; i++) {
+        ctx.moveTo(drops[i].x, drops[i].y);
+        ctx.lineTo(drops[i].x, drops[i].y + 11);
+      }
+      ctx.stroke();
+    }
+    ctx.save();
+    ctx.translate(can.x, can.y); ctx.rotate(can.tilt - 0.1);
+    // handle
+    ctx.strokeStyle = "#1b7f8c"; ctx.lineWidth = 8; ctx.lineCap = "round";
+    ctx.beginPath(); ctx.arc(6, -26, 27, Math.PI * 0.95, Math.PI * 2.05); ctx.stroke();
+    // spout to the stream point
+    ctx.strokeStyle = "#25b3c4"; ctx.lineWidth = 13;
+    ctx.beginPath(); ctx.moveTo(-24, 8); ctx.lineTo(L.SPOUT_DX, 30); ctx.stroke();
+    // rose head
+    ctx.fillStyle = "#ffd94d";
+    ctx.beginPath(); ctx.ellipse(L.SPOUT_DX, 34, 15, 8, 0.25, 0, 6.29); ctx.fill();
+    ctx.fillStyle = "#b8860b";
+    for (var h = -1; h <= 1; h++) { ctx.beginPath(); ctx.arc(L.SPOUT_DX + h * 8, 37, 2, 0, 6.29); ctx.fill(); }
+    // body
+    ctx.fillStyle = "#1fb6c9"; rr(-34, -24, 72, 58, 13); ctx.fill();
+    ctx.fillStyle = "#25d3e8"; rr(-34, -24, 72, 17, 9); ctx.fill();
+    ctx.fillStyle = "rgba(255,255,255,0.28)"; rr(-27, -18, 13, 44, 6); ctx.fill();
+    // flower decal
+    for (var k = 0; k < 5; k++) {
+      var a = k * Math.PI * 2 / 5;
+      ctx.fillStyle = "#ff8cd1";
+      ctx.beginPath(); ctx.arc(4 + Math.cos(a) * 9, 7 + Math.sin(a) * 9, 6.5, 0, 6.29); ctx.fill();
+    }
+    ctx.fillStyle = "#ffe98a";
+    ctx.beginPath(); ctx.arc(4, 7, 5, 0, 6.29); ctx.fill();
+    ctx.restore();
+  }
+
+  function drawHUD() {
+    ctx.fillStyle = "rgba(4,16,28,0.72)"; ctx.fillRect(0, 0, world.w, L.HUD_H);
+    ctx.fillStyle = "rgba(125,255,178,0.5)"; ctx.fillRect(0, L.HUD_H - 2, world.w, 2);
+    text("SCORE " + S.score, 16, 27, 23, "#e8ecff", "left");
+    text("BEST " + Math.max(S.best, S.score), 16, 56, 15, "#8fb8a8", "left", 700);
+    // timer bar
+    var tw = Math.min(190, world.w * 0.36), tx = world.w / 2 - tw / 2;
+    ctx.fillStyle = "rgba(255,255,255,0.16)"; rr(tx, 18, tw, 15, 8); ctx.fill();
+    var frac = L.clamp(S.timeLeft / L.GAME_TIME, 0, 1);
+    ctx.fillStyle = S.timeLeft < 10 ? "#ff5d5d" : "#3ddc84";
+    if (frac > 0.01) { rr(tx, 18, tw * frac, 15, 8); ctx.fill(); }
+    text(Math.ceil(S.timeLeft) + "s", world.w / 2, 52, 19, "#e8ecff");
+    // hearts
+    var hearts = "";
+    for (var i = 0; i < L.MAX_HEARTS; i++) hearts += i < S.hearts ? "♥" : "♡";
+    text(hearts, world.w - 16, 27, 24, "#ff6c8c", "right");
+    // combo pill
+    if (S.combo > 1) {
+      ctx.fillStyle = "rgba(255,217,77,0.92)";
+      rr(world.w - 104, 44, 88, 25, 13); ctx.fill();
+      text("COMBO x" + S.combo, world.w - 60, 57, 15, "#4a3200");
+    } else {
+      text("🌸 " + S.blooms, world.w - 16, 56, 16, "#a8d8c0", "right", 700);
+    }
+  }
+
+  function draw(now) {
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    ctx.fillStyle = "#07131f"; ctx.fillRect(0, 0, VW, VH);
+    var shX = shake ? (Math.random() - 0.5) * shake : 0;
+    var shY = shake ? (Math.random() - 0.5) * shake : 0;
+    ctx.translate(offX + shX, offY + shY);
+    ctx.scale(scale, scale);
+    ctx.save();
+    ctx.beginPath(); ctx.rect(0, 0, world.w, 720); ctx.clip();
+
+    drawBackground(now);
+    var sorted = plants.slice().sort(function (a, b) { return a.y - b.y; });
+    for (var i = 0; i < sorted.length; i++) drawPlant(sorted[i], now);
+    drawCan(now);
+
+    for (i = 0; i < particles.length; i++) {
+      var p = particles[i];
+      ctx.globalAlpha = 1 - p.age / p.life;
+      ctx.fillStyle = p.color;
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, 6.29); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    for (i = 0; i < floats.length; i++) {
+      var f = floats[i];
+      ctx.globalAlpha = L.clamp(1.25 - f.age, 0, 1);
+      text(f.text, f.x, f.y, f.big ? 27 : 21, f.color);
+    }
+    ctx.globalAlpha = 1;
+
+    if (S.screen === "playing" || S.screen === "over") drawHUD();
+
+    if (S.screen === "title") {
+      ctx.fillStyle = "rgba(4,14,24,0.63)"; ctx.fillRect(0, 0, world.w, 720);
+      text("🌸 NEON GARDENER 🌸", world.w / 2, 150, world.w < 560 ? 37 : 46, "#7dffb2");
+      text("60 seconds of neon gardening!", world.w / 2, 198, 21, "#e8ecff", "center", 700);
+      text("Drag the watering can — shower dry sprouts", world.w / 2, 248, 19, "#cfe8ff", "center", 600);
+      text("until they BLOOM for 100 x combo.", world.w / 2, 276, 19, "#cfe8ff", "center", 600);
+      text("Chain 4 blooms to raise combo to x5.", world.w / 2, 312, 19, "#cfe8ff", "center", 600);
+      text("Golden flowers pay 5x ★", world.w / 2, 348, 20, "#ffd94d");
+      text("Never water the red THORN WEEDS!", world.w / 2, 382, 20, "#ff8a8a");
+      var pulse = 1 + Math.sin(now / 320) * 0.04;
+      ctx.save(); ctx.translate(world.w / 2, 478); ctx.scale(pulse, pulse);
+      ctx.fillStyle = "#2fae6b"; rr(-118, -31, 236, 62, 31); ctx.fill();
+      text("▶ TAP TO START", 0, 1, 25, "#ffffff");
+      ctx.restore();
+      if (S.best > 0) text("Best: " + S.best, world.w / 2, 548, 19, "#8fb8a8", "center", 700);
+      text("Day 85 · drag or arrow keys · M mutes", world.w / 2, 676, 15, "#7d9bb0", "center", 600);
+    }
+    if (S.screen === "over") {
+      ctx.fillStyle = "rgba(4,14,24,0.62)"; ctx.fillRect(0, 0, world.w, 720);
+      text(S.hearts <= 0 ? "🌵 THORNED OUT!" : "🌙 TIME'S UP!", world.w / 2, 196, 40, "#7dffb2");
+      text("Score " + S.score, world.w / 2, 262, 44, "#ffffff");
+      text("🌸 " + S.blooms + " blooms   ★ " + S.goldenBlooms + " golden   🥀 " + S.wilts + " wilted",
+        world.w / 2, 318, 20, "#cfe8ff", "center", 700);
+      if (S.flawless) text("Flawless garden +500 included!", world.w / 2, 354, 20, "#7dffb2");
+      text("Best: " + S.best, world.w / 2, 398, 21, "#ffd94d", "center", 700);
+      ctx.fillStyle = "#2fae6b"; rr(world.w / 2 - 118, 452, 236, 62, 31); ctx.fill();
+      text("↻ TAP TO RESTART", world.w / 2, 484, 24, "#ffffff");
+    }
+    ctx.restore();
+  }
+
+  // ---------- input ----------
+  function toWorld(e) {
+    return { x: (e.clientX - offX) / scale, y: (e.clientY - offY) / scale };
+  }
+  canvas.addEventListener("pointerdown", function (e) {
+    e.preventDefault();
+    var p = toWorld(e);
+    if (S.screen === "title") { startGame(); return; }
+    if (S.screen === "over") {
+      if (performance.now() - overAtWall > 700) startGame();
+      return;
+    }
+    pointer.down = true;
+    var t = L.clampCan(p.x, p.y - 72, world.w);
+    can.tx = t.x; can.ty = t.y;
+  });
+  canvas.addEventListener("pointermove", function (e) {
+    if (S.screen !== "playing") return;
+    if (!pointer.down && e.pointerType !== "mouse") return;
+    var p = toWorld(e);
+    var t = L.clampCan(p.x, p.y - 72, world.w);
+    can.tx = t.x; can.ty = t.y;
+  });
+  window.addEventListener("pointerup", function () { pointer.down = false; });
+  window.addEventListener("pointercancel", function () { pointer.down = false; });
+  window.addEventListener("keydown", function (e) {
+    keys[e.key] = true;
+    if (e.key === "m" || e.key === "M") muted = !muted;
+    if (e.key === " " || e.key === "Enter") {
+      e.preventDefault();
+      if (S.screen === "title") startGame();
+      else if (S.screen === "over" && performance.now() - overAtWall > 700) startGame();
+    }
+    if (e.key.indexOf("Arrow") === 0) e.preventDefault();
+  });
+  window.addEventListener("keyup", function (e) { keys[e.key] = false; });
+
+  // test / automation hooks
+  window.__game = {
+    state: function () {
+      return { screen: S.screen, score: S.score, best: S.best, combo: S.combo,
+        chain: S.chain, hearts: S.hearts, blooms: S.blooms,
+        goldenBlooms: S.goldenBlooms, wilts: S.wilts, weedHits: S.weedHits,
+        elapsed: elapsed, timeLeft: S.timeLeft,
+        can: { x: Math.round(can.x), y: Math.round(can.y) },
+        streamX: Math.round(L.streamX(can.x)),
+        plants: plants.length,
+        sprouts: plants.filter(function (p) { return p.state === "sprout" && !p.weed; }).length,
+        weeds: plants.filter(function (p) { return p.state === "sprout" && p.weed; }).length,
+        watering: plants.filter(function (p) { return p.watering && p.state === "sprout"; }).length };
+    },
+    start: startGame,
+    clearPlants: function () { plants = []; },
+    spawnPlant: function (x, y, golden) { return makePlant(x, y, { golden: !!golden }); },
+    spawnWeedAt: function (x, y) { var w = makePlant(x, y, { weed: true }); w.dry = w.dryMax = 9; return w; },
+    placeCan: function (x, y) { can.x = can.tx = x; can.y = can.ty = y; },
+    setChain: function (n) { S.chain = n; S.combo = L.comboForChain(n); },
+    setTimeLeft: function (s) { elapsed = L.GAME_TIME - s; S.timeLeft = s; },
+    setGrowth: function (x, y, g) {
+      for (var i = 0; i < plants.length; i++) {
+        if (plants[i].x === x && plants[i].y === y) { plants[i].growth = g; return true; }
+      }
+      return false;
+    },
+    setDry: function (x, y, secs) {
+      for (var i = 0; i < plants.length; i++) {
+        if (plants[i].x === x && plants[i].y === y) { plants[i].dry = secs; return true; }
+      }
+      return false;
+    }
+  };
+
+  if (AUTO) startGame();
+  var last = performance.now();
+  function frame(now) {
+    var dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    update(dt);
+    draw(now);
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
