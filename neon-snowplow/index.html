@@ -1,0 +1,700 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Neon Snowplow — Day 88</title>
+<meta name="description" content="Neon Snowplow — 60 seconds of neon snowplowing! Drag the plow truck through glowing snow drifts for 100 x combo. Golden drifts pay 5x — dodge the black ice!">
+<script data-goatcounter="https://raymartin.goatcounter.com/count" async src="//gc.zgo.at/count.js"></script>
+<style>
+html,body{overflow:hidden;position:fixed;width:100%;overscroll-behavior:none}
+html,body{height:100%;margin:0;padding:0;background:#08101f;touch-action:none;-webkit-user-select:none;user-select:none;font-family:'Segoe UI',system-ui,sans-serif}
+#c{position:fixed;inset:0;display:block;touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+/* Neon Snowplow — Day 88. A 60-second neon snowplowing game.
+   DRAG the plow truck (arrows/WASD too) and drive your blade through
+   glowing snow drifts to clear them for 100 x combo. Chain 4 clears
+   to raise the combo x1->x5. Every 6th drift is GOLDEN (5x). A drift
+   left too long refreezes solid and resets the combo. BLACK ICE
+   patches spin you out — one hit costs a heart (3) and resets the
+   combo. Flawless (no ice) +500. M mutes. */
+if (typeof document !== "undefined") {
+  document.addEventListener("touchmove", function (e) { e.preventDefault(); }, { passive: false });
+}
+
+//LOGIC-START
+var SnowplowLogic = (function () {
+  var W = 480, H = 720;
+  var GAME_TIME = 60, MAX_HEARTS = 3;
+  var HUD_H = 76;
+  var CLEAR_POINTS = 100;
+  var GOLD_EVERY = 6;
+  var FLAWLESS_BONUS = 500;
+  var BLADE_R = 34;
+  var PLAYER_SPEED = 920;
+  var ICE_R = 32;
+
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  function computeWorld(vw) {
+    var w = Math.round(vw * 0.92);
+    if (w < 480) w = 480;
+    if (w > 1120) w = 1120;
+    return { w: w, h: 720 };
+  }
+  function roadHalf(ww) { return Math.min(ww * 0.36, 380); }
+  function makeState() {
+    return { screen: "title", score: 0, best: 0, combo: 1, chain: 0,
+      cleared: 0, goldenCleared: 0, refrozen: 0, hits: 0,
+      hearts: MAX_HEARTS, timeLeft: GAME_TIME, flawless: false };
+  }
+  function comboForChain(chain) {
+    var c = 1 + Math.floor(chain / 4);
+    return c > 5 ? 5 : c;
+  }
+  function isGoldenSpawn(n) { return n > 0 && n % GOLD_EVERY === 0; }
+  function scorePoints(base, combo, golden) {
+    return base * combo * (golden ? 5 : 1);
+  }
+  function flawlessBonus(hits, cleared) {
+    return (hits === 0 && cleared > 0) ? FLAWLESS_BONUS : 0;
+  }
+  function timeLeftAt(elapsed) { return Math.max(0, GAME_TIME - elapsed); }
+  function spawnIntervalAt(t) { return 1.25 - 0.55 * (clamp(t, 0, GAME_TIME) / GAME_TIME); }
+  function driftLifeAt(t) { return 15 - 4 * (clamp(t, 0, GAME_TIME) / GAME_TIME); }
+  function iceIntervalAt(t) { return 5.0 - 1.8 * (clamp(t, 0, GAME_TIME) / GAME_TIME); }
+  function maxDriftsAt(ww) { return ww < 680 ? 6 : (ww < 950 ? 8 : 10); }
+  function clampPlayer(x, y, ww) {
+    var half = roadHalf(ww);
+    return { x: clamp(x, ww / 2 - half + 34, ww / 2 + half - 34),
+             y: clamp(y, HUD_H + 40, 676) };
+  }
+  function dist(ax, ay, bx, by) {
+    var dx = ax - bx, dy = ay - by;
+    return Math.sqrt(dx * dx + dy * dy);
+  }
+  function stepToward(x, y, tx, ty, speed, dt) {
+    var d = dist(x, y, tx, ty);
+    if (d === 0) return { x: x, y: y, arrived: true };
+    var step = speed * dt;
+    if (step >= d) return { x: tx, y: ty, arrived: true };
+    return { x: x + (tx - x) / d * step, y: y + (ty - y) / d * step, arrived: false };
+  }
+  function bladeHits(bx, by, drift) {
+    return dist(bx, by, drift.x, drift.y) < BLADE_R + drift.r * 0.72;
+  }
+  function iceHits(px, py, ice) {
+    return dist(px, py, ice.x, ice.y) < ICE_R + 16;
+  }
+  return { W: W, H: H, GAME_TIME: GAME_TIME, MAX_HEARTS: MAX_HEARTS,
+    HUD_H: HUD_H, CLEAR_POINTS: CLEAR_POINTS, GOLD_EVERY: GOLD_EVERY,
+    FLAWLESS_BONUS: FLAWLESS_BONUS, BLADE_R: BLADE_R,
+    PLAYER_SPEED: PLAYER_SPEED, ICE_R: ICE_R,
+    clamp: clamp, computeWorld: computeWorld, roadHalf: roadHalf,
+    makeState: makeState, comboForChain: comboForChain,
+    isGoldenSpawn: isGoldenSpawn, scorePoints: scorePoints,
+    flawlessBonus: flawlessBonus, timeLeftAt: timeLeftAt,
+    spawnIntervalAt: spawnIntervalAt, driftLifeAt: driftLifeAt,
+    iceIntervalAt: iceIntervalAt, maxDriftsAt: maxDriftsAt,
+    clampPlayer: clampPlayer, dist: dist, stepToward: stepToward,
+    bladeHits: bladeHits, iceHits: iceHits };
+})();
+if (typeof window !== "undefined") window.SnowplowLogic = SnowplowLogic;
+//LOGIC-END
+
+(function () {
+  var L = SnowplowLogic;
+  var canvas = document.getElementById("c");
+  var ctx = canvas.getContext("2d");
+  var VW = 480, VH = 720, scale = 1, offX = 0, offY = 0;
+  var WW = 480, WH = 720;
+  var AUTO = /[?&]auto=1/.test(location.search);
+
+  function resize() {
+    var dpr = Math.min(window.devicePixelRatio || 1, 3);
+    VW = window.innerWidth; VH = window.innerHeight;
+    canvas.width = Math.round(VW * dpr);
+    canvas.height = Math.round(VH * dpr);
+    canvas.style.width = VW + "px";
+    canvas.style.height = VH + "px";
+    var world = L.computeWorld(VW);
+    WW = world.w; WH = world.h;
+    scale = Math.min(VW / WW, VH / WH);
+    offX = (VW - WW * scale) / 2;
+    offY = (VH - WH * scale) / 2;
+    canvas._dpr = dpr;
+  }
+  window.addEventListener("resize", resize);
+  window.addEventListener("orientationchange", resize);
+  resize();
+
+  // ---- audio ----
+  var AC = null, muted = false;
+  function audio() {
+    if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
+    if (AC && AC.state === "suspended") AC.resume();
+    return AC;
+  }
+  function tone(freq, dur, type, vol, slide) {
+    if (muted) return;
+    var ac = audio(); if (!ac) return;
+    var o = ac.createOscillator(), g = ac.createGain();
+    o.type = type || "sine"; o.frequency.value = freq;
+    if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(30, slide), ac.currentTime + dur);
+    g.gain.setValueAtTime(vol || 0.12, ac.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + dur);
+    o.connect(g); g.connect(ac.destination);
+    o.start(); o.stop(ac.currentTime + dur);
+  }
+  function buzz(ms) { if (navigator.vibrate) { try { navigator.vibrate(ms); } catch (e) {} } }
+
+  // ---- state ----
+  var S = L.makeState();
+  try { S.best = parseInt(localStorage.getItem("neon_snowplow_best") || "0", 10) || 0; } catch (e) {}
+  var player = { x: 240, y: 560, tx: 240, ty: 560, angle: -Math.PI / 2, speed: 0, spin: 0, invuln: 0 };
+  var drifts = [], ices = [], particles = [], floaters = [], flakes = [];
+  var spawnCount = 0, spawnTimer = 0, iceTimer = 4, elapsed = 0, overAt = 0;
+  var keys = {};
+  var roadScroll = 0;
+  for (var i = 0; i < 90; i++) flakes.push({ x: Math.random(), y: Math.random(), s: 1 + Math.random() * 2.4, v: 0.03 + Math.random() * 0.07, ph: Math.random() * 6.28 });
+
+  function reset() {
+    var best = S.best;
+    S = L.makeState(); S.best = best; S.screen = "playing";
+    player.x = WW / 2; player.y = 560; player.tx = player.x; player.ty = player.y;
+    player.angle = -Math.PI / 2; player.speed = 0; player.spin = 0; player.invuln = 0;
+    drifts = []; ices = []; particles = []; floaters = [];
+    spawnCount = 0; spawnTimer = 0.2; iceTimer = 4.5; elapsed = 0;
+  }
+  function bladePos() {
+    return { x: player.x + Math.cos(player.angle) * 42,
+             y: player.y + Math.sin(player.angle) * 42 };
+  }
+  function spawnDriftAt(x, y, golden) {
+    var d = { x: x, y: y, r: golden ? 34 : 27 + Math.random() * 12,
+      golden: !!golden, age: 0, life: L.driftLifeAt(elapsed), pop: 0 };
+    drifts.push(d);
+    return d;
+  }
+  function spawnDrift() {
+    spawnCount++;
+    var half = L.roadHalf(WW);
+    var x = WW / 2 + (Math.random() * 2 - 1) * (half - 52);
+    var y = 150 + Math.random() * 490;
+    if (L.dist(x, y, player.x, player.y) < 110) y = y > 400 ? y - 220 : y + 220;
+    spawnDriftAt(x, y, L.isGoldenSpawn(spawnCount));
+  }
+  function spawnIceAt(x, y) {
+    var ice = { x: x, y: y, age: 0, life: 9 };
+    ices.push(ice);
+    return ice;
+  }
+  function spawnIce() {
+    var half = L.roadHalf(WW);
+    var x = WW / 2 + (Math.random() * 2 - 1) * (half - 56);
+    var y = 170 + Math.random() * 450;
+    if (L.dist(x, y, player.x, player.y) < 150) return;
+    spawnIceAt(x, y);
+    tone(320, 0.18, "sine", 0.05, 180);
+  }
+  function burst(x, y, color, n, spd) {
+    for (var i = 0; i < n; i++) {
+      var a = Math.random() * 6.283, v = (0.3 + Math.random() * 0.7) * (spd || 220);
+      particles.push({ x: x, y: y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 60,
+        life: 0.55 + Math.random() * 0.4, age: 0, color: color, r: 2 + Math.random() * 3.5 });
+    }
+  }
+  function floater(x, y, text, color, big) {
+    floaters.push({ x: x, y: y, text: text, color: color, age: 0, big: !!big });
+  }
+  function clearDrift(d) {
+    var pts = L.scorePoints(L.CLEAR_POINTS, S.combo, d.golden);
+    S.score += pts;
+    S.cleared++;
+    if (d.golden) S.goldenCleared++;
+    S.chain++;
+    var newCombo = L.comboForChain(S.chain);
+    if (newCombo > S.combo) { S.combo = newCombo; floater(player.x, player.y - 70, "COMBO x" + S.combo + "!", "#ffd94d", true); }
+    floater(d.x, d.y - 34, "+" + pts, d.golden ? "#ffd94d" : "#bfe9ff", d.golden);
+    burst(d.x, d.y, d.golden ? "#ffd94d" : "#eaf7ff", d.golden ? 34 : 22, 280);
+    tone(d.golden ? 880 : 520 + S.combo * 60, 0.16, "triangle", 0.12, d.golden ? 1320 : 760);
+    buzz(d.golden ? 35 : 12);
+  }
+  function hitIce(ice) {
+    S.hits++;
+    S.hearts--;
+    S.chain = 0; S.combo = 1;
+    player.spin = 0.85; player.invuln = 1.6;
+    floater(player.x, player.y - 64, "BLACK ICE! -1 ♥", "#ff5d7a", true);
+    burst(player.x, player.y, "#7ce7ff", 26, 260);
+    tone(220, 0.35, "sawtooth", 0.1, 70);
+    buzz(80);
+    if (S.hearts <= 0) endGame();
+  }
+  function endGame() {
+    if (S.screen !== "playing") return;
+    var bonus = L.flawlessBonus(S.hits, S.cleared);
+    S.flawless = bonus > 0;
+    S.score += bonus;
+    S.screen = "over";
+    overAt = performance.now();
+    if (S.score > S.best) {
+      S.best = S.score;
+      try { localStorage.setItem("neon_snowplow_best", String(S.best)); } catch (e) {}
+    }
+    tone(660, 0.25, "triangle", 0.12); setTimeout(function () { tone(880, 0.3, "triangle", 0.12); }, 160);
+  }
+
+  // ---- input ----
+  function toWorld(cx, cy) {
+    return { x: (cx - offX) / scale, y: (cy - offY) / scale };
+  }
+  var dragging = false;
+  function pointerDown(cx, cy) {
+    audio();
+    if (S.screen === "title") { reset(); return; }
+    if (S.screen === "over") {
+      if (performance.now() - overAt > 700) reset();
+      return;
+    }
+    dragging = true;
+    var w = toWorld(cx, cy);
+    var c = L.clampPlayer(w.x, w.y, WW);
+    player.tx = c.x; player.ty = c.y;
+  }
+  function pointerMove(cx, cy) {
+    if (!dragging || S.screen !== "playing") return;
+    var w = toWorld(cx, cy);
+    var c = L.clampPlayer(w.x, w.y, WW);
+    player.tx = c.x; player.ty = c.y;
+  }
+  canvas.addEventListener("pointerdown", function (e) { pointerDown(e.clientX, e.clientY); });
+  canvas.addEventListener("pointermove", function (e) { pointerMove(e.clientX, e.clientY); });
+  window.addEventListener("pointerup", function () { dragging = false; });
+  window.addEventListener("keydown", function (e) {
+    keys[e.key.toLowerCase()] = true;
+    if (e.key.toLowerCase() === "m") muted = !muted;
+    if ((e.key === " " || e.key === "Enter") && S.screen !== "playing") pointerDown(VW / 2, VH / 2);
+    if (["arrowup", "arrowdown", "arrowleft", "arrowright", " "].indexOf(e.key.toLowerCase()) >= 0) e.preventDefault();
+  });
+  window.addEventListener("keyup", function (e) { keys[e.key.toLowerCase()] = false; });
+
+  // ---- update ----
+  function update(dt) {
+    roadScroll = (roadScroll + dt * 46) % 64;
+    for (var i = 0; i < flakes.length; i++) {
+      var f = flakes[i];
+      f.y += f.v * dt; f.x += Math.sin(elapsed * 1.4 + f.ph) * 0.008 * dt;
+      if (f.y > 1.02) { f.y = -0.02; f.x = Math.random(); }
+    }
+    for (i = particles.length - 1; i >= 0; i--) {
+      var p = particles[i]; p.age += dt;
+      p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 420 * dt;
+      if (p.age >= p.life) particles.splice(i, 1);
+    }
+    for (i = floaters.length - 1; i >= 0; i--) {
+      floaters[i].age += dt; floaters[i].y -= 46 * dt;
+      if (floaters[i].age > 1.05) floaters.splice(i, 1);
+    }
+    if (S.screen !== "playing") return;
+    elapsed += dt;
+    S.timeLeft = L.timeLeftAt(elapsed);
+    if (S.timeLeft <= 0) { endGame(); return; }
+
+    if (AUTO) {
+      var target = null, bd = 1e9;
+      for (i = 0; i < drifts.length; i++) {
+        var dd = L.dist(player.x, player.y, drifts[i].x, drifts[i].y) - (drifts[i].golden ? 160 : 0);
+        if (dd < bd) { bd = dd; target = drifts[i]; }
+      }
+      if (target) { player.tx = target.x; player.ty = target.y; }
+      for (i = 0; i < ices.length; i++) {
+        if (L.dist(player.tx, player.ty, ices[i].x, ices[i].y) < 90) {
+          player.tx += player.tx < ices[i].x ? -110 : 110;
+          var cc = L.clampPlayer(player.tx, player.ty, WW);
+          player.tx = cc.x; player.ty = cc.y;
+        }
+      }
+    }
+    var kx = (keys["arrowright"] || keys["d"] ? 1 : 0) - (keys["arrowleft"] || keys["a"] ? 1 : 0);
+    var ky = (keys["arrowdown"] || keys["s"] ? 1 : 0) - (keys["arrowup"] || keys["w"] ? 1 : 0);
+    if (kx || ky) {
+      var kc = L.clampPlayer(player.x + kx * 260, player.y + ky * 260, WW);
+      player.tx = kc.x; player.ty = kc.y;
+    }
+
+    if (player.invuln > 0) player.invuln -= dt;
+    if (player.spin > 0) {
+      player.spin -= dt;
+      player.angle += dt * 11;
+      player.speed = 0;
+    } else {
+      var before = { x: player.x, y: player.y };
+      var step = L.stepToward(player.x, player.y, player.tx, player.ty, L.PLAYER_SPEED, dt);
+      player.x = step.x; player.y = step.y;
+      var moved = L.dist(before.x, before.y, player.x, player.y);
+      player.speed = dt > 0 ? moved / dt : 0;
+      if (moved > 1.2) {
+        var want = Math.atan2(player.y - before.y, player.x - before.x);
+        var diff = want - player.angle;
+        while (diff > Math.PI) diff -= Math.PI * 2;
+        while (diff < -Math.PI) diff += Math.PI * 2;
+        player.angle += diff * Math.min(1, dt * 14);
+      }
+      if (player.speed > 240 && Math.random() < 0.75) {
+        var bp = bladePos();
+        particles.push({ x: bp.x, y: bp.y, vx: -Math.cos(player.angle) * 90 + (Math.random() - 0.5) * 160,
+          vy: -Math.sin(player.angle) * 90 + (Math.random() - 0.5) * 160,
+          life: 0.4, age: 0, color: "#dff4ff", r: 2 + Math.random() * 3 });
+      }
+    }
+
+    spawnTimer -= dt;
+    if (spawnTimer <= 0) {
+      if (drifts.length < L.maxDriftsAt(WW)) spawnDrift();
+      spawnTimer = L.spawnIntervalAt(elapsed);
+    }
+    iceTimer -= dt;
+    if (iceTimer <= 0) {
+      if (ices.length < 3) spawnIce();
+      iceTimer = L.iceIntervalAt(elapsed);
+    }
+
+    var blade = bladePos();
+    for (i = drifts.length - 1; i >= 0; i--) {
+      var d = drifts[i];
+      d.age += dt;
+      d.pop = Math.min(1, d.pop + dt * 3.2);
+      if (player.spin <= 0 && player.speed > 60 && L.bladeHits(blade.x, blade.y, d)) {
+        drifts.splice(i, 1);
+        clearDrift(d);
+        continue;
+      }
+      if (d.age >= d.life) {
+        drifts.splice(i, 1);
+        S.refrozen++;
+        S.chain = 0; S.combo = 1;
+        floater(d.x, d.y - 30, "REFROZEN!", "#8fb8ff", false);
+        burst(d.x, d.y, "#8fb8ff", 12, 150);
+        tone(300, 0.2, "sine", 0.07, 160);
+      }
+    }
+    for (i = ices.length - 1; i >= 0; i--) {
+      var ice = ices[i];
+      ice.age += dt;
+      if (ice.age >= ice.life) { ices.splice(i, 1); continue; }
+      if (player.invuln <= 0 && player.spin <= 0 && L.iceHits(player.x, player.y, ice)) {
+        ices.splice(i, 1);
+        hitIce(ice);
+        if (S.screen !== "playing") return;
+      }
+    }
+  }
+
+  // ---- draw ----
+  function rr(x, y, w, h, r) {
+    r = Math.max(0, Math.min(r, w / 2, h / 2));
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+  function text(str, x, y, size, color, align, weight) {
+    ctx.font = (weight || 800) + " " + size + "px 'Segoe UI',system-ui,sans-serif";
+    ctx.textAlign = align || "center";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = color;
+    ctx.fillText(str, x, y);
+  }
+  function drawScene() {
+    var g = ctx.createLinearGradient(0, 0, 0, WH);
+    g.addColorStop(0, "#0a1836"); g.addColorStop(1, "#0d2247");
+    ctx.fillStyle = g; ctx.fillRect(0, 0, WW, WH);
+    var half = L.roadHalf(WW), cx = WW / 2;
+    // snow fields
+    ctx.fillStyle = "#dcefff";
+    ctx.fillRect(0, L.HUD_H, cx - half, WH - L.HUD_H);
+    ctx.fillRect(cx + half, L.HUD_H, cx - half, WH - L.HUD_H);
+    ctx.fillStyle = "rgba(140,190,255,0.35)";
+    for (var i = 0; i < 26; i++) {
+      var sx = ((i * 173) % Math.max(60, cx - half - 30)) + 14;
+      var sy = L.HUD_H + 26 + ((i * 211) % 560);
+      ctx.beginPath(); ctx.ellipse(sx, sy, 20 + (i % 4) * 7, 7, 0, 0, 6.283); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(WW - sx, (sy + 140) % 620 + 90, 20 + (i % 3) * 8, 7, 0, 0, 6.283); ctx.fill();
+    }
+    // pine trees + lamps on banks
+    for (i = 0; i < 7; i++) {
+      var ty = 130 + i * 92;
+      drawPine(34 + (i % 2) * 26, ty, 1);
+      drawPine(WW - 34 - ((i + 1) % 2) * 26, ty + 40, 1);
+    }
+    // road
+    ctx.fillStyle = "#232c47";
+    ctx.fillRect(cx - half, L.HUD_H, half * 2, WH - L.HUD_H);
+    ctx.fillStyle = "rgba(190,225,255,0.16)";
+    ctx.fillRect(cx - half, L.HUD_H, 26, WH - L.HUD_H);
+    ctx.fillRect(cx + half - 26, L.HUD_H, 26, WH - L.HUD_H);
+    ctx.fillStyle = "#ffd94d";
+    for (var y = L.HUD_H - 64 + roadScroll; y < WH; y += 64) {
+      rr(cx - 4, y, 8, 34, 4); ctx.fill();
+    }
+    ctx.fillStyle = "rgba(255,255,255,0.75)";
+    ctx.fillRect(cx - half + 8, L.HUD_H, 4, WH - L.HUD_H);
+    ctx.fillRect(cx + half - 12, L.HUD_H, 4, WH - L.HUD_H);
+    // drifts
+    for (i = 0; i < drifts.length; i++) drawDrift(drifts[i]);
+    for (i = 0; i < ices.length; i++) drawIce(ices[i]);
+    drawTruck();
+    for (i = 0; i < particles.length; i++) {
+      var p = particles[i];
+      ctx.globalAlpha = Math.max(0, 1 - p.age / p.life);
+      ctx.fillStyle = p.color;
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, 6.283); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    // falling snow
+    ctx.fillStyle = "rgba(255,255,255,0.85)";
+    for (i = 0; i < flakes.length; i++) {
+      var f = flakes[i];
+      ctx.beginPath(); ctx.arc(f.x * WW, f.y * WH, f.s, 0, 6.283); ctx.fill();
+    }
+    for (i = 0; i < floaters.length; i++) {
+      var fl = floaters[i];
+      ctx.globalAlpha = Math.max(0, 1 - fl.age / 1.05);
+      text(fl.text, fl.x, fl.y, fl.big ? 30 : 22, fl.color);
+    }
+    ctx.globalAlpha = 1;
+  }
+  function drawPine(x, y, s) {
+    ctx.fillStyle = "#5a3a22";
+    ctx.fillRect(x - 3 * s, y + 16 * s, 6 * s, 10 * s);
+    ctx.fillStyle = "#0f7a5c";
+    for (var i = 0; i < 3; i++) {
+      var w = (30 - i * 7) * s, yy = y + 18 * s - i * 15 * s;
+      ctx.beginPath();
+      ctx.moveTo(x - w / 2, yy); ctx.lineTo(x + w / 2, yy); ctx.lineTo(x, yy - 24 * s);
+      ctx.closePath(); ctx.fill();
+    }
+    ctx.fillStyle = "rgba(255,255,255,0.9)";
+    ctx.beginPath(); ctx.arc(x, y - 34 * s, 4 * s, 0, 6.283); ctx.fill();
+    ctx.fillStyle = "#ff8cd1";
+    ctx.beginPath(); ctx.arc(x - 7 * s, y + 2 * s, 2.6 * s, 0, 6.283); ctx.fill();
+    ctx.fillStyle = "#ffd94d";
+    ctx.beginPath(); ctx.arc(x + 7 * s, y - 10 * s, 2.6 * s, 0, 6.283); ctx.fill();
+  }
+  function drawDrift(d) {
+    var remain = 1 - d.age / d.life;
+    var urgent = remain < 0.28;
+    var r = d.r * (0.4 + 0.6 * d.pop);
+    ctx.save();
+    ctx.translate(d.x, d.y);
+    ctx.shadowColor = d.golden ? "#ffd94d" : "#9fdcff";
+    ctx.shadowBlur = d.golden ? 26 : 16;
+    var g = ctx.createRadialGradient(-r * 0.3, -r * 0.4, r * 0.15, 0, 0, r);
+    if (d.golden) { g.addColorStop(0, "#fff6c9"); g.addColorStop(0.65, "#ffd94d"); g.addColorStop(1, "#f0a92e"); }
+    else { g.addColorStop(0, "#ffffff"); g.addColorStop(0.65, "#dff4ff"); g.addColorStop(1, "#a9d8ff"); }
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.ellipse(0, 0, r, r * 0.78, 0, 0, 6.283); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(-r * 0.42, r * 0.18, r * 0.55, r * 0.42, 0, 0, 6.283); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(r * 0.44, r * 0.16, r * 0.52, r * 0.4, 0, 0, 6.283); ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = d.golden ? "#b97a08" : "#6fb7e8";
+    text(d.golden ? "★" : "❄", 0, -2, r * 0.72, d.golden ? "#b97a08" : "#6fb7e8");
+    // life ring
+    ctx.strokeStyle = urgent ? "#ff5d7a" : "rgba(108,240,255,0.85)";
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.arc(0, 0, r + 7, -Math.PI / 2, -Math.PI / 2 + remain * 6.283);
+    ctx.stroke();
+    ctx.restore();
+  }
+  function drawIce(ice) {
+    var pulse = 0.85 + Math.sin(elapsed * 6 + ice.x) * 0.15;
+    ctx.save();
+    ctx.translate(ice.x, ice.y);
+    ctx.shadowColor = "#38c8ff"; ctx.shadowBlur = 18;
+    var g = ctx.createRadialGradient(-8, -8, 4, 0, 0, L.ICE_R);
+    g.addColorStop(0, "rgba(210,250,255,0.95)");
+    g.addColorStop(0.6, "rgba(90,200,255,0.75)");
+    g.addColorStop(1, "rgba(30,110,220,0.65)");
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.ellipse(0, 0, L.ICE_R * pulse, L.ICE_R * 0.72 * pulse, 0.4, 0, 6.283); ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = "rgba(255,255,255,0.9)"; ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(-18, -6); ctx.lineTo(-4, 2); ctx.lineTo(6, -8); ctx.lineTo(18, 4);
+    ctx.moveTo(-10, 12); ctx.lineTo(2, 4); ctx.lineTo(14, 12);
+    ctx.stroke();
+    text("ICE!", 0, -L.ICE_R - 12, 15, "#7ce7ff");
+    ctx.restore();
+  }
+  function drawTruck() {
+    if (player.invuln > 0 && player.spin <= 0 && Math.floor(elapsed * 14) % 2 === 0) ctx.globalAlpha = 0.45;
+    ctx.save();
+    ctx.translate(player.x, player.y);
+    ctx.rotate(player.angle + Math.PI / 2);
+    // headlight cone
+    var lg = ctx.createLinearGradient(0, -40, 0, -150);
+    lg.addColorStop(0, "rgba(255,240,170,0.34)");
+    lg.addColorStop(1, "rgba(255,240,170,0)");
+    ctx.fillStyle = lg;
+    ctx.beginPath();
+    ctx.moveTo(-16, -38); ctx.lineTo(16, -38); ctx.lineTo(52, -150); ctx.lineTo(-52, -150);
+    ctx.closePath(); ctx.fill();
+    // blade
+    ctx.shadowColor = "#6cf0ff"; ctx.shadowBlur = 14;
+    ctx.fillStyle = "#c7d6ea";
+    rr(-46, -52, 92, 14, 6); ctx.fill();
+    ctx.fillStyle = "#ff8c2e";
+    rr(-46, -52, 92, 5, 3); ctx.fill();
+    ctx.shadowBlur = 0;
+    // wheels
+    ctx.fillStyle = "#141a2c";
+    rr(-30, -30, 12, 22, 4); ctx.fill();
+    rr(18, -30, 12, 22, 4); ctx.fill();
+    rr(-30, 16, 12, 22, 4); ctx.fill();
+    rr(18, 16, 12, 22, 4); ctx.fill();
+    // body
+    ctx.shadowColor = "#ff8c2e"; ctx.shadowBlur = 16;
+    var g = ctx.createLinearGradient(0, -40, 0, 44);
+    g.addColorStop(0, "#ffb02e"); g.addColorStop(1, "#f06414");
+    ctx.fillStyle = g;
+    rr(-26, -40, 52, 84, 12); ctx.fill();
+    ctx.shadowBlur = 0;
+    // cab + windshield
+    ctx.fillStyle = "#24365e";
+    rr(-21, -34, 42, 26, 8); ctx.fill();
+    ctx.fillStyle = "#9fe8ff";
+    rr(-18, -32, 36, 15, 6); ctx.fill();
+    // salt hopper
+    ctx.fillStyle = "#ffe3b3";
+    rr(-21, 2, 42, 34, 7); ctx.fill();
+    ctx.fillStyle = "#ffffff";
+    ctx.beginPath(); ctx.ellipse(0, 14, 17, 10, 0, 0, 6.283); ctx.fill();
+    // beacon
+    var blink = Math.sin(elapsed * 10) > 0;
+    ctx.fillStyle = blink ? "#ffe94d" : "#c9860a";
+    ctx.shadowColor = "#ffd94d"; ctx.shadowBlur = blink ? 18 : 4;
+    ctx.beginPath(); ctx.arc(0, -4, 6, 0, 6.283); ctx.fill();
+    ctx.shadowBlur = 0;
+    // headlights
+    ctx.fillStyle = "#fff6c9";
+    ctx.beginPath(); ctx.arc(-17, -40, 5, 0, 6.283); ctx.fill();
+    ctx.beginPath(); ctx.arc(17, -40, 5, 0, 6.283); ctx.fill();
+    ctx.restore();
+    ctx.globalAlpha = 1;
+  }
+  function drawHUD() {
+    ctx.fillStyle = "rgba(6,12,30,0.88)";
+    ctx.fillRect(0, 0, WW, L.HUD_H);
+    text("SCORE", 66, 20, 13, "#8fb8ff");
+    text(String(S.score), 66, 48, 30, "#ffffff");
+    text("TIME", WW / 2, 20, 13, "#8fb8ff");
+    text(String(Math.ceil(S.timeLeft)), WW / 2, 48, 32, S.timeLeft <= 10 ? "#ff5d7a" : "#6cf0ff");
+    var hearts = "";
+    for (var i = 0; i < L.MAX_HEARTS; i++) hearts += i < S.hearts ? "♥" : "♡";
+    text(hearts, WW - 70, 30, 26, "#ff5d7a");
+    text("COMBO x" + S.combo, WW - 70, 58, 16, S.combo >= 4 ? "#ffd94d" : "#b18cff");
+    // time bar
+    ctx.fillStyle = "rgba(255,255,255,0.14)";
+    ctx.fillRect(0, L.HUD_H - 5, WW, 5);
+    ctx.fillStyle = S.timeLeft <= 10 ? "#ff5d7a" : "#6cf0ff";
+    ctx.fillRect(0, L.HUD_H - 5, WW * (S.timeLeft / L.GAME_TIME), 5);
+  }
+  function drawTitle() {
+    drawScene();
+    ctx.fillStyle = "rgba(5,10,28,0.55)";
+    ctx.fillRect(0, L.HUD_H, WW, WH - L.HUD_H);
+    text("❄ NEON ❄", WW / 2, 196, 30, "#6cf0ff");
+    text("SNOWPLOW", WW / 2, 254, 58, "#ffffff");
+    text("Day 88 · 60 seconds of snowplowing!", WW / 2, 304, 19, "#bfe9ff", "center", 600);
+    text("Drag the plow through snow drifts: 100 x combo", WW / 2, 362, 19, "#e8ecff", "center", 600);
+    text("Chain 4 clears to raise combo to x5 · golden drifts 5x", WW / 2, 394, 17, "#ffd94d", "center", 600);
+    text("Drifts refreeze if ignored — dodge the black ice!", WW / 2, 426, 17, "#7ce7ff", "center", 600);
+    var pulse = 1 + Math.sin(elapsed * 4) * 0.04;
+    ctx.save(); ctx.translate(WW / 2, 520); ctx.scale(pulse, pulse);
+    ctx.fillStyle = "#ff8c2e"; rr(-118, -34, 236, 68, 34); ctx.fill();
+    text("▶  START PLOWING", 0, 2, 25, "#ffffff");
+    ctx.restore();
+    if (S.best > 0) text("Best: " + S.best, WW / 2, 596, 18, "#8fb8ff", "center", 600);
+  }
+  function drawOver() {
+    drawScene();
+    ctx.fillStyle = "rgba(5,10,28,0.62)";
+    ctx.fillRect(0, L.HUD_H, WW, WH - L.HUD_H);
+    text(S.hearts <= 0 ? "SPUN OUT!" : "ROAD CLEAR!", WW / 2, 218, 46, "#ffffff");
+    text("Score " + S.score, WW / 2, 282, 40, "#6cf0ff");
+    text("Drifts cleared: " + S.cleared + "  (★ " + S.goldenCleared + " golden)", WW / 2, 338, 20, "#e8ecff", "center", 600);
+    text("Refrozen: " + S.refrozen + "   Ice hits: " + S.hits, WW / 2, 370, 18, "#bfe9ff", "center", 600);
+    if (S.flawless) text("FLAWLESS +500 — no ice touched!", WW / 2, 408, 20, "#ffd94d");
+    text("Best: " + S.best, WW / 2, 448, 19, "#8fb8ff", "center", 600);
+    ctx.fillStyle = "#ff8c2e"; rr(WW / 2 - 118, 496, 236, 68, 34); ctx.fill();
+    text("↻  PLOW AGAIN", WW / 2, 531, 25, "#ffffff");
+  }
+  function draw() {
+    var dpr = canvas._dpr || 1;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = "#08101f";
+    ctx.fillRect(0, 0, VW, VH);
+    ctx.translate(offX, offY);
+    ctx.scale(scale, scale);
+    if (S.screen === "title") drawTitle();
+    else if (S.screen === "over") drawOver();
+    else drawScene();
+    drawHUD();
+  }
+
+  var last = performance.now();
+  function frame(now) {
+    var dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
+    last = now;
+    if (S.screen !== "playing") elapsed += dt;
+    update(dt);
+    draw();
+    requestAnimationFrame(frame);
+  }
+  // seed a pretty title scene
+  player.x = WW / 2; player.y = 560; player.tx = player.x; player.ty = player.y;
+  spawnDriftAt(WW / 2 - 90, 300, false);
+  spawnDriftAt(WW / 2 + 80, 420, true);
+  spawnDriftAt(WW / 2 + 30, 210, false);
+  spawnIceAt(WW / 2 - 110, 480);
+  if (AUTO) reset();
+  requestAnimationFrame(frame);
+
+  window.__game = {
+    state: function () {
+      var o = {}; for (var k in S) o[k] = S[k];
+      o.elapsed = elapsed;
+      o.player = { x: player.x, y: player.y, angle: player.angle, speed: player.speed };
+      o.driftCount = drifts.length; o.iceCount = ices.length;
+      o.world = { w: WW, h: WH };
+      return o;
+    },
+    player: player,
+    drifts: function () { return drifts; },
+    ices: function () { return ices; },
+    start: reset,
+    spawnDriftAt: spawnDriftAt,
+    spawnIceAt: spawnIceAt,
+    bladePos: bladePos,
+    clearAll: function () { drifts = []; ices = []; },
+    setChain: function (n) { S.chain = n; S.combo = L.comboForChain(n); },
+    placePlayer: function (x, y) { player.x = x; player.y = y; player.tx = x; player.ty = y; player.angle = -Math.PI / 2; player.spin = 0; player.invuln = 0; },
+    setDriftAge: function (i, age) { if (drifts[i]) drifts[i].age = age; },
+    setTimeLeft: function (t) { elapsed = L.GAME_TIME - t; S.timeLeft = t; },
+    world: function () { return { w: WW, h: WH }; },
+    setTarget: function (x, y) { var c = L.clampPlayer(x, y, WW); player.tx = c.x; player.ty = c.y; },
+    setElapsed: function (t) { elapsed = t; S.timeLeft = L.timeLeftAt(t); }
+  };
+})();
+</script>
+</body>
+</html>
