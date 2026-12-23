@@ -1,0 +1,794 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Neon Gingerbread — Day 89</title>
+<meta name="description" content="Neon Gingerbread — 60 seconds of gingerbread decorating! Drag the piping bag over cookies to ice them for 100 x combo. Golden cookies pay 5x — never ice a burnt one, and dodge the cat paw!">
+<script data-goatcounter="https://raymartin.goatcounter.com/count" async src="//gc.zgo.at/count.js"></script>
+<style>
+html,body{overflow:hidden;position:fixed;width:100%;overscroll-behavior:none}
+html,body{height:100%;margin:0;padding:0;background:#160b24;touch-action:none;-webkit-user-select:none;user-select:none;font-family:'Segoe UI',system-ui,sans-serif}
+#c{position:fixed;inset:0;display:block;touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+/* Neon Gingerbread — Day 89. A 60-second gingerbread decorating game.
+   DRAG the piping bag (arrows/WASD too) and hover its tip over a
+   gingerbread cookie to pipe the icing on. Fully iced = 100 x combo.
+   Chain 4 iced to raise the combo x1->x5. Every 6th cookie is GOLDEN
+   (5x). A cookie left too long goes STALE and resets the combo.
+   BURNT cookies (dark, smoking) must never be iced — finishing one
+   costs a heart (3). Every few seconds the CAT PAW telegraphs a
+   circle, then swats: be somewhere else or lose a heart.
+   Flawless (no hearts lost) +500. M mutes. */
+if (typeof document !== "undefined") {
+  document.addEventListener("touchmove", function (e) { e.preventDefault(); }, { passive: false });
+}
+
+//LOGIC-START
+var GingerbreadLogic = (function () {
+  var W = 480, H = 720;
+  var GAME_TIME = 60, MAX_HEARTS = 3;
+  var HUD_H = 76;
+  var ICE_POINTS = 100;
+  var GOLD_EVERY = 6;
+  var FLAWLESS_BONUS = 500;
+  var COOKIE_R = 44;
+  var TIP_R = 30;
+  var PAW_R = 62;
+  var PLAYER_SPEED = 980;
+  var ICE_SECONDS = 1.05;
+
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  function computeWorld(vw) {
+    var w = Math.round(vw * 0.92);
+    if (w < 480) w = 480;
+    if (w > 1120) w = 1120;
+    return { w: w, h: 720 };
+  }
+  function makeState() {
+    return { screen: "title", score: 0, best: 0, combo: 1, chain: 0,
+      iced: 0, goldenIced: 0, stale: 0, burntIced: 0, hits: 0,
+      hearts: MAX_HEARTS, timeLeft: GAME_TIME, flawless: false };
+  }
+  function comboForChain(chain) {
+    var c = 1 + Math.floor(chain / 4);
+    return c > 5 ? 5 : c;
+  }
+  function isGoldenSpawn(n) { return n > 0 && n % GOLD_EVERY === 0; }
+  function isBurntSpawn(n) { return n > 0 && n % 5 === 3; }
+  function scorePoints(base, combo, golden) {
+    return base * combo * (golden ? 5 : 1);
+  }
+  function flawlessBonus(hits, iced) {
+    return (hits === 0 && iced > 0) ? FLAWLESS_BONUS : 0;
+  }
+  function timeLeftAt(elapsed) { return Math.max(0, GAME_TIME - elapsed); }
+  function spawnIntervalAt(t) { return 1.15 - 0.45 * (clamp(t, 0, GAME_TIME) / GAME_TIME); }
+  function cookieLifeAt(t) { return 14 - 3.5 * (clamp(t, 0, GAME_TIME) / GAME_TIME); }
+  function pawIntervalAt(t) { return 7.5 - 2.2 * (clamp(t, 0, GAME_TIME) / GAME_TIME); }
+  function maxCookiesAt(ww) { return ww < 680 ? 5 : (ww < 950 ? 7 : 9); }
+  function clampPlayer(x, y, ww) {
+    return { x: clamp(x, 44, ww - 44), y: clamp(y, HUD_H + 46, 676) };
+  }
+  function dist(ax, ay, bx, by) {
+    var dx = ax - bx, dy = ay - by;
+    return Math.sqrt(dx * dx + dy * dy);
+  }
+  function stepToward(x, y, tx, ty, speed, dt) {
+    var d = dist(x, y, tx, ty);
+    if (d === 0) return { x: x, y: y, arrived: true };
+    var step = speed * dt;
+    if (step >= d) return { x: tx, y: ty, arrived: true };
+    return { x: x + (tx - x) / d * step, y: y + (ty - y) / d * step, arrived: false };
+  }
+  function tipIces(px, py, cookie) {
+    return dist(px, py, cookie.x, cookie.y) < COOKIE_R + TIP_R * 0.4;
+  }
+  function pawHits(px, py, paw) {
+    return dist(px, py, paw.x, paw.y) < PAW_R;
+  }
+  function iceProgressAfter(progress, dt, icing) {
+    if (!icing) return progress;
+    return Math.min(1, progress + dt / ICE_SECONDS);
+  }
+  return { W: W, H: H, GAME_TIME: GAME_TIME, MAX_HEARTS: MAX_HEARTS,
+    HUD_H: HUD_H, ICE_POINTS: ICE_POINTS, GOLD_EVERY: GOLD_EVERY,
+    FLAWLESS_BONUS: FLAWLESS_BONUS, COOKIE_R: COOKIE_R, TIP_R: TIP_R,
+    PAW_R: PAW_R, PLAYER_SPEED: PLAYER_SPEED, ICE_SECONDS: ICE_SECONDS,
+    clamp: clamp, computeWorld: computeWorld, makeState: makeState,
+    comboForChain: comboForChain, isGoldenSpawn: isGoldenSpawn,
+    isBurntSpawn: isBurntSpawn, scorePoints: scorePoints,
+    flawlessBonus: flawlessBonus, timeLeftAt: timeLeftAt,
+    spawnIntervalAt: spawnIntervalAt, cookieLifeAt: cookieLifeAt,
+    pawIntervalAt: pawIntervalAt, maxCookiesAt: maxCookiesAt,
+    clampPlayer: clampPlayer, dist: dist, stepToward: stepToward,
+    tipIces: tipIces, pawHits: pawHits, iceProgressAfter: iceProgressAfter };
+})();
+if (typeof window !== "undefined") window.GingerbreadLogic = GingerbreadLogic;
+//LOGIC-END
+
+(function () {
+  var L = GingerbreadLogic;
+  var canvas = document.getElementById("c");
+  var ctx = canvas.getContext("2d");
+  var VW = 480, VH = 720, scale = 1, offX = 0, offY = 0;
+  var WW = 480, WH = 720;
+  var AUTO = /[?&]auto=1/.test(location.search);
+
+  function resize() {
+    var dpr = Math.min(window.devicePixelRatio || 1, 3);
+    VW = window.innerWidth; VH = window.innerHeight;
+    canvas.width = Math.round(VW * dpr);
+    canvas.height = Math.round(VH * dpr);
+    canvas.style.width = VW + "px";
+    canvas.style.height = VH + "px";
+    var world = L.computeWorld(VW);
+    WW = world.w; WH = world.h;
+    scale = Math.min(VW / WW, VH / WH);
+    offX = (VW - WW * scale) / 2;
+    offY = (VH - WH * scale) / 2;
+    canvas._dpr = dpr;
+  }
+  window.addEventListener("resize", resize);
+  window.addEventListener("orientationchange", resize);
+  resize();
+
+  // ---- audio ----
+  var AC = null, muted = false;
+  function audio() {
+    if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
+    if (AC && AC.state === "suspended") AC.resume();
+    return AC;
+  }
+  function tone(freq, dur, type, vol, slide) {
+    if (muted) return;
+    var ac = audio(); if (!ac) return;
+    var o = ac.createOscillator(), g = ac.createGain();
+    o.type = type || "sine"; o.frequency.value = freq;
+    if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(30, slide), ac.currentTime + dur);
+    g.gain.setValueAtTime(vol || 0.12, ac.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + dur);
+    o.connect(g); g.connect(ac.destination);
+    o.start(); o.stop(ac.currentTime + dur);
+  }
+  function buzz(ms) { if (navigator.vibrate) { try { navigator.vibrate(ms); } catch (e) {} } }
+
+  // ---- state ----
+  var S = L.makeState();
+  try { S.best = parseInt(localStorage.getItem("neon_gingerbread_best") || "0", 10) || 0; } catch (e) {}
+  var player = { x: 240, y: 560, tx: 240, ty: 560, angle: -0.6, speed: 0, invuln: 0, icing: false };
+  var cookies = [], particles = [], floaters = [], sparkles = [];
+  var paw = null; // {x,y,phase:'warn'|'swat',t}
+  var spawnCount = 0, spawnTimer = 0, pawTimer = 6, elapsed = 0, overAt = 0;
+  var keys = {};
+  var SHAPES = ["man", "star", "tree", "round"];
+  for (var i = 0; i < 70; i++) sparkles.push({ x: Math.random(), y: Math.random(), s: 1 + Math.random() * 2.2, ph: Math.random() * 6.28 });
+
+  function reset() {
+    var best = S.best;
+    S = L.makeState(); S.best = best; S.screen = "playing";
+    player.x = WW / 2; player.y = 560; player.tx = player.x; player.ty = player.y;
+    player.invuln = 0; player.icing = false;
+    cookies = []; particles = []; floaters = []; paw = null;
+    spawnCount = 0; spawnTimer = 0.15; pawTimer = 6.5; elapsed = 0;
+  }
+  function spawnCookieAt(x, y, kind) {
+    var c = { x: x, y: y, kind: kind || "normal",
+      shape: SHAPES[spawnCount % SHAPES.length],
+      progress: 0, age: 0, life: kind === "burnt" ? 9 : L.cookieLifeAt(elapsed),
+      pop: 0, wob: Math.random() * 6.28 };
+    cookies.push(c);
+    return c;
+  }
+  function spawnCookie() {
+    spawnCount++;
+    var kind = L.isGoldenSpawn(spawnCount) ? "golden" : (L.isBurntSpawn(spawnCount) ? "burnt" : "normal");
+    for (var tries = 0; tries < 14; tries++) {
+      var x = 70 + Math.random() * (WW - 140);
+      var y = 165 + Math.random() * 460;
+      var ok = true;
+      for (var j = 0; j < cookies.length; j++) {
+        if (L.dist(x, y, cookies[j].x, cookies[j].y) < 108) { ok = false; break; }
+      }
+      if (ok || tries === 13) { spawnCookieAt(x, y, kind); return; }
+    }
+  }
+  function spawnPawAt(x, y) {
+    paw = { x: x, y: y, phase: "warn", t: 0 };
+    tone(500, 0.16, "sine", 0.06, 900);
+    return paw;
+  }
+  function burst(x, y, color, n, spd) {
+    for (var i = 0; i < n; i++) {
+      var a = Math.random() * 6.283, v = (0.3 + Math.random() * 0.7) * (spd || 220);
+      particles.push({ x: x, y: y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 60,
+        life: 0.55 + Math.random() * 0.4, age: 0, color: color, r: 2 + Math.random() * 3.5 });
+    }
+  }
+  function floater(x, y, text, color, big) {
+    floaters.push({ x: x, y: y, text: text, color: color, age: 0, big: !!big });
+  }
+  function finishCookie(c) {
+    if (c.kind === "burnt") {
+      S.burntIced++;
+      loseHeart(c.x, c.y, "BURNT! -1 ♥");
+      burst(c.x, c.y, "#555", 26, 200);
+      return;
+    }
+    var golden = c.kind === "golden";
+    var pts = L.scorePoints(L.ICE_POINTS, S.combo, golden);
+    S.score += pts;
+    S.iced++;
+    if (golden) S.goldenIced++;
+    S.chain++;
+    var newCombo = L.comboForChain(S.chain);
+    if (newCombo > S.combo) { S.combo = newCombo; floater(player.x, player.y - 84, "COMBO x" + S.combo + "!", "#ffd94d", true); }
+    floater(c.x, c.y - 52, "+" + pts, golden ? "#ffd94d" : "#ffb3d9", golden);
+    burst(c.x, c.y, golden ? "#ffd94d" : "#ffffff", golden ? 36 : 24, 280);
+    burst(c.x, c.y, "#ff5d8f", 10, 200);
+    tone(golden ? 880 : 540 + S.combo * 60, 0.16, "triangle", 0.12, golden ? 1320 : 820);
+    buzz(golden ? 35 : 12);
+  }
+  function loseHeart(x, y, label) {
+    S.hits++;
+    S.hearts--;
+    S.chain = 0; S.combo = 1;
+    player.invuln = 1.6;
+    floater(x, y - 64, label, "#ff5d7a", true);
+    tone(220, 0.35, "sawtooth", 0.1, 70);
+    buzz(80);
+    if (S.hearts <= 0) endGame();
+  }
+  function endGame() {
+    if (S.screen !== "playing") return;
+    var bonus = L.flawlessBonus(S.hits, S.iced);
+    S.flawless = bonus > 0;
+    S.score += bonus;
+    S.screen = "over";
+    overAt = performance.now();
+    if (S.score > S.best) {
+      S.best = S.score;
+      try { localStorage.setItem("neon_gingerbread_best", String(S.best)); } catch (e) {}
+    }
+    tone(660, 0.25, "triangle", 0.12); setTimeout(function () { tone(880, 0.3, "triangle", 0.12); }, 160);
+  }
+
+  // ---- input ----
+  function toWorld(cx, cy) {
+    return { x: (cx - offX) / scale, y: (cy - offY) / scale };
+  }
+  var dragging = false;
+  function pointerDown(cx, cy) {
+    audio();
+    if (S.screen === "title") { reset(); return; }
+    if (S.screen === "over") {
+      if (performance.now() - overAt > 700) reset();
+      return;
+    }
+    dragging = true;
+    var w = toWorld(cx, cy);
+    var c = L.clampPlayer(w.x, w.y, WW);
+    player.tx = c.x; player.ty = c.y;
+  }
+  function pointerMove(cx, cy) {
+    if (!dragging || S.screen !== "playing") return;
+    var w = toWorld(cx, cy);
+    var c = L.clampPlayer(w.x, w.y, WW);
+    player.tx = c.x; player.ty = c.y;
+  }
+  canvas.addEventListener("pointerdown", function (e) { pointerDown(e.clientX, e.clientY); });
+  canvas.addEventListener("pointermove", function (e) { pointerMove(e.clientX, e.clientY); });
+  window.addEventListener("pointerup", function () { dragging = false; });
+  window.addEventListener("keydown", function (e) {
+    keys[e.key.toLowerCase()] = true;
+    if (e.key.toLowerCase() === "m") muted = !muted;
+    if ((e.key === " " || e.key === "Enter") && S.screen !== "playing") pointerDown(VW / 2, VH / 2);
+    if (["arrowup", "arrowdown", "arrowleft", "arrowright", " "].indexOf(e.key.toLowerCase()) >= 0) e.preventDefault();
+  });
+  window.addEventListener("keyup", function (e) { keys[e.key.toLowerCase()] = false; });
+
+  // ---- update ----
+  function update(dt) {
+    for (var i = particles.length - 1; i >= 0; i--) {
+      var p = particles[i]; p.age += dt;
+      p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 420 * dt;
+      if (p.age >= p.life) particles.splice(i, 1);
+    }
+    for (i = floaters.length - 1; i >= 0; i--) {
+      floaters[i].age += dt; floaters[i].y -= 46 * dt;
+      if (floaters[i].age > 1.05) floaters.splice(i, 1);
+    }
+    if (S.screen !== "playing") return;
+    elapsed += dt;
+    S.timeLeft = L.timeLeftAt(elapsed);
+    if (S.timeLeft <= 0) { endGame(); return; }
+
+    if (AUTO) {
+      var target = null, bd = 1e9;
+      for (i = 0; i < cookies.length; i++) {
+        if (cookies[i].kind === "burnt") continue;
+        var dd = L.dist(player.x, player.y, cookies[i].x, cookies[i].y)
+          - (cookies[i].kind === "golden" ? 200 : 0)
+          - cookies[i].progress * 160
+          - (1 - cookies[i].age / cookies[i].life < 0.3 ? 120 : 0);
+        if (dd < bd) { bd = dd; target = cookies[i]; }
+      }
+      if (target) { player.tx = target.x; player.ty = target.y; }
+      // steer clear of burnt cookies near the target point
+      for (i = 0; i < cookies.length; i++) {
+        if (cookies[i].kind !== "burnt") continue;
+        if (L.dist(player.tx, player.ty, cookies[i].x, cookies[i].y) < 78) {
+          player.tx += player.tx < cookies[i].x ? -70 : 70;
+          player.ty += player.ty < cookies[i].y ? -40 : 40;
+        }
+      }
+      // dodge the paw telegraph
+      if (paw && paw.phase === "warn" && L.dist(player.x, player.y, paw.x, paw.y) < 150) {
+        var ax = player.x - paw.x, ay = player.y - paw.y;
+        var ad = Math.sqrt(ax * ax + ay * ay);
+        if (ad < 24) { ax = 1; ay = -0.45; ad = Math.sqrt(ax * ax + ay * ay); }
+        player.tx = paw.x + ax / ad * 190;
+        player.ty = paw.y + ay / ad * 190;
+      }
+      var ac = L.clampPlayer(player.tx, player.ty, WW);
+      player.tx = ac.x; player.ty = ac.y;
+    }
+    var kx = (keys["arrowright"] || keys["d"] ? 1 : 0) - (keys["arrowleft"] || keys["a"] ? 1 : 0);
+    var ky = (keys["arrowdown"] || keys["s"] ? 1 : 0) - (keys["arrowup"] || keys["w"] ? 1 : 0);
+    if (kx || ky) {
+      var kc = L.clampPlayer(player.x + kx * 280, player.y + ky * 280, WW);
+      player.tx = kc.x; player.ty = kc.y;
+    }
+
+    if (player.invuln > 0) player.invuln -= dt;
+    var before = { x: player.x, y: player.y };
+    var step = L.stepToward(player.x, player.y, player.tx, player.ty, L.PLAYER_SPEED, dt);
+    player.x = step.x; player.y = step.y;
+    var moved = L.dist(before.x, before.y, player.x, player.y);
+    player.speed = dt > 0 ? moved / dt : 0;
+    if (moved > 1.2) {
+      var want = Math.atan2(player.y - before.y, player.x - before.x);
+      var diff = want - player.angle;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      player.angle += diff * Math.min(1, dt * 10);
+    }
+
+    spawnTimer -= dt;
+    if (spawnTimer <= 0) {
+      if (cookies.length < L.maxCookiesAt(WW)) spawnCookie();
+      spawnTimer = L.spawnIntervalAt(elapsed);
+    }
+    pawTimer -= dt;
+    if (pawTimer <= 0 && !paw) {
+      spawnPawAt(player.x, player.y);
+      pawTimer = L.pawIntervalAt(elapsed);
+    }
+    if (paw) {
+      paw.t += dt;
+      if (paw.phase === "warn" && paw.t >= 0.95) {
+        paw.phase = "swat"; paw.t = 0;
+        tone(160, 0.22, "sawtooth", 0.1, 60);
+        buzz(45);
+        burst(paw.x, paw.y, "#ffb3d9", 18, 240);
+        if (player.invuln <= 0 && L.pawHits(player.x, player.y, paw)) {
+          loseHeart(player.x, player.y, "CAT PAW! -1 ♥");
+          if (S.screen !== "playing") return;
+        }
+      } else if (paw.phase === "swat" && paw.t >= 0.55) {
+        paw = null;
+      }
+    }
+
+    player.icing = false;
+    for (i = cookies.length - 1; i >= 0; i--) {
+      var c = cookies[i];
+      c.age += dt;
+      c.pop = Math.min(1, c.pop + dt * 3.2);
+      if (L.tipIces(player.x, player.y, c)) {
+        player.icing = true;
+        c.progress = L.iceProgressAfter(c.progress, dt, true);
+        if (Math.random() < 0.55) {
+          particles.push({ x: player.x + (Math.random() - 0.5) * 26, y: player.y + (Math.random() - 0.5) * 26,
+            vx: (Math.random() - 0.5) * 60, vy: 30 + Math.random() * 50,
+            life: 0.35, age: 0, color: "#ffffff", r: 2 + Math.random() * 2.6 });
+        }
+        if (c.progress >= 1) {
+          cookies.splice(i, 1);
+          finishCookie(c);
+          if (S.screen !== "playing") return;
+          continue;
+        }
+      }
+      if (c.age >= c.life) {
+        cookies.splice(i, 1);
+        if (c.kind !== "burnt") {
+          S.stale++;
+          S.chain = 0; S.combo = 1;
+          floater(c.x, c.y - 44, "STALE!", "#c9a06a", false);
+          burst(c.x, c.y, "#c9a06a", 12, 150);
+          tone(300, 0.2, "sine", 0.07, 160);
+        }
+      }
+    }
+  }
+
+  // ---- draw ----
+  function rr(x, y, w, h, r) {
+    r = Math.max(0, Math.min(r, w / 2, h / 2));
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+  function text(str, x, y, size, color, align, weight) {
+    ctx.font = (weight || 800) + " " + size + "px 'Segoe UI',system-ui,sans-serif";
+    ctx.textAlign = align || "center";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = color;
+    ctx.fillText(str, x, y);
+  }
+  function starPath(cx, cy, r, rot) {
+    ctx.beginPath();
+    for (var i = 0; i < 10; i++) {
+      var rad = i % 2 === 0 ? r : r * 0.48;
+      var a = rot + i * Math.PI / 5 - Math.PI / 2;
+      var x = cx + Math.cos(a) * rad, y = cy + Math.sin(a) * rad;
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.closePath();
+  }
+  function drawScene() {
+    var g = ctx.createLinearGradient(0, 0, 0, WH);
+    g.addColorStop(0, "#241038"); g.addColorStop(1, "#160b24");
+    ctx.fillStyle = g; ctx.fillRect(0, 0, WW, WH);
+    // sparkles
+    for (var i = 0; i < sparkles.length; i++) {
+      var sp = sparkles[i];
+      ctx.globalAlpha = 0.35 + 0.35 * Math.sin(elapsed * 2 + sp.ph);
+      ctx.fillStyle = "#ffd9ec";
+      ctx.beginPath(); ctx.arc(sp.x * WW, sp.y * WH, sp.s, 0, 6.283); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    // baking tray
+    var trayX = 26, trayY = L.HUD_H + 18, trayW = WW - 52, trayH = WH - L.HUD_H - 44;
+    ctx.shadowColor = "rgba(255,93,143,0.35)"; ctx.shadowBlur = 24;
+    var tg = ctx.createLinearGradient(0, trayY, 0, trayY + trayH);
+    tg.addColorStop(0, "#3a2358"); tg.addColorStop(1, "#2a1844");
+    ctx.fillStyle = tg;
+    rr(trayX, trayY, trayW, trayH, 26); ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = "rgba(255,179,217,0.5)"; ctx.lineWidth = 3;
+    rr(trayX + 8, trayY + 8, trayW - 16, trayH - 16, 20); ctx.stroke();
+    // parchment dots
+    ctx.fillStyle = "rgba(255,255,255,0.05)";
+    for (var gx = trayX + 44; gx < trayX + trayW - 20; gx += 56) {
+      for (var gy = trayY + 44; gy < trayY + trayH - 20; gy += 56) {
+        ctx.beginPath(); ctx.arc(gx, gy, 5, 0, 6.283); ctx.fill();
+      }
+    }
+    // string lights along the top of the tray
+    var bulbCols = ["#ff5d8f", "#ffd94d", "#6cf0ff", "#8dff9a", "#b18cff"];
+    ctx.strokeStyle = "rgba(255,255,255,0.25)"; ctx.lineWidth = 2;
+    ctx.beginPath();
+    for (var lx = trayX + 16; lx <= trayX + trayW - 16; lx += 8) {
+      var ly = trayY + 14 + Math.sin((lx - trayX) / 46) * 7;
+      if (lx === trayX + 16) ctx.moveTo(lx, ly); else ctx.lineTo(lx, ly);
+    }
+    ctx.stroke();
+    var bi = 0;
+    for (lx = trayX + 34; lx < trayX + trayW - 16; lx += 46) {
+      ly = trayY + 14 + Math.sin((lx - trayX) / 46) * 7;
+      ctx.fillStyle = bulbCols[bi % bulbCols.length];
+      ctx.shadowColor = bulbCols[bi % bulbCols.length]; ctx.shadowBlur = 12;
+      ctx.beginPath(); ctx.arc(lx, ly + 7, 5.5, 0, 6.283); ctx.fill();
+      bi++;
+    }
+    ctx.shadowBlur = 0;
+    for (i = 0; i < cookies.length; i++) drawCookie(cookies[i]);
+    if (paw) drawPaw(paw);
+    drawBag();
+    for (i = 0; i < particles.length; i++) {
+      var p = particles[i];
+      ctx.globalAlpha = Math.max(0, 1 - p.age / p.life);
+      ctx.fillStyle = p.color;
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, 6.283); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    for (i = 0; i < floaters.length; i++) {
+      var fl = floaters[i];
+      ctx.globalAlpha = Math.max(0, 1 - fl.age / 1.05);
+      text(fl.text, fl.x, fl.y, fl.big ? 30 : 22, fl.color);
+    }
+    ctx.globalAlpha = 1;
+  }
+  function cookieBody(c, r) {
+    // path for the cookie shape, centred at 0,0, radius r
+    if (c.shape === "star") { starPath(0, 0, r, 0); return; }
+    if (c.shape === "tree") {
+      ctx.beginPath();
+      ctx.moveTo(0, -r);
+      ctx.lineTo(r * 0.42, -r * 0.34); ctx.lineTo(r * 0.22, -r * 0.34);
+      ctx.lineTo(r * 0.66, r * 0.28); ctx.lineTo(r * 0.3, r * 0.28);
+      ctx.lineTo(r * 0.86, r * 0.82); ctx.lineTo(r * 0.2, r * 0.82);
+      ctx.lineTo(r * 0.2, r); ctx.lineTo(-r * 0.2, r);
+      ctx.lineTo(-r * 0.2, r * 0.82); ctx.lineTo(-r * 0.86, r * 0.82);
+      ctx.lineTo(-r * 0.3, r * 0.28); ctx.lineTo(-r * 0.66, r * 0.28);
+      ctx.lineTo(-r * 0.22, -r * 0.34); ctx.lineTo(-r * 0.42, -r * 0.34);
+      ctx.closePath();
+      return;
+    }
+    ctx.beginPath(); ctx.arc(0, 0, r * 0.92, 0, 6.283); // round
+  }
+  function drawCookie(c) {
+    var remain = 1 - c.age / c.life;
+    var urgent = c.kind !== "burnt" && remain < 0.28;
+    var r = L.COOKIE_R * (0.4 + 0.6 * c.pop);
+    ctx.save();
+    ctx.translate(c.x, c.y + Math.sin(elapsed * 2.4 + c.wob) * 2.5);
+    // shadow
+    ctx.fillStyle = "rgba(0,0,0,0.35)";
+    ctx.beginPath(); ctx.ellipse(3, r * 0.86, r * 0.85, r * 0.2, 0, 0, 6.283); ctx.fill();
+    ctx.shadowColor = c.kind === "golden" ? "#ffd94d" : (c.kind === "burnt" ? "#000" : "#ff8c42");
+    ctx.shadowBlur = c.kind === "golden" ? 28 : 14;
+    var g = ctx.createRadialGradient(-r * 0.3, -r * 0.4, r * 0.15, 0, 0, r * 1.15);
+    if (c.kind === "golden") { g.addColorStop(0, "#ffe98a"); g.addColorStop(0.65, "#f5b93e"); g.addColorStop(1, "#c97f14"); }
+    else if (c.kind === "burnt") { g.addColorStop(0, "#4a3a33"); g.addColorStop(0.65, "#2e211c"); g.addColorStop(1, "#17100d"); }
+    else { g.addColorStop(0, "#d98a4b"); g.addColorStop(0.65, "#b4642a"); g.addColorStop(1, "#8a4517"); }
+    ctx.fillStyle = g;
+    if (c.shape === "man") {
+      ctx.beginPath(); ctx.arc(0, -r * 0.6, r * 0.42, 0, 6.283); ctx.fill();
+      rr(-r * 0.36, -r * 0.32, r * 0.72, r * 0.95, r * 0.3); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(-r * 0.62, -r * 0.08, r * 0.3, r * 0.22, 0.5, 0, 6.283); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(r * 0.62, -r * 0.08, r * 0.3, r * 0.22, -0.5, 0, 6.283); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(-r * 0.3, r * 0.72, r * 0.24, r * 0.34, 0.35, 0, 6.283); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(r * 0.3, r * 0.72, r * 0.24, r * 0.34, -0.35, 0, 6.283); ctx.fill();
+    } else {
+      cookieBody(c, r); ctx.fill();
+    }
+    ctx.shadowBlur = 0;
+    // icing: white outline sweep + dots, scaled by progress
+    if (c.progress > 0) {
+      ctx.strokeStyle = c.kind === "burnt" ? "#9a8f88" : "#ffffff";
+      ctx.lineWidth = 5; ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 0.8, -Math.PI / 2, -Math.PI / 2 + c.progress * 6.283);
+      ctx.stroke();
+      var dots = Math.floor(c.progress * 6);
+      var dotCols = ["#ff5d8f", "#6cf0ff", "#8dff9a", "#ffd94d", "#b18cff", "#ff8c42"];
+      for (var i = 0; i < dots; i++) {
+        var a = i * 6.283 / 6 + 0.5;
+        ctx.fillStyle = dotCols[i];
+        ctx.beginPath(); ctx.arc(Math.cos(a) * r * 0.48, Math.sin(a) * r * 0.48, 5.5, 0, 6.283); ctx.fill();
+      }
+      if (c.progress > 0.45) {
+        ctx.fillStyle = "#ffffff";
+        ctx.beginPath(); ctx.arc(0, 0, 6, 0, 6.283); ctx.fill();
+      }
+    }
+    // face for the gingerbread man / round
+    if (c.shape === "man" || c.shape === "round") {
+      var fy = c.shape === "man" ? -r * 0.62 : -r * 0.18;
+      ctx.fillStyle = c.kind === "burnt" ? "#0d0906" : "#3a1e08";
+      ctx.beginPath(); ctx.arc(-r * 0.16, fy - 2, 3.6, 0, 6.283); ctx.fill();
+      ctx.beginPath(); ctx.arc(r * 0.16, fy - 2, 3.6, 0, 6.283); ctx.fill();
+      ctx.strokeStyle = ctx.fillStyle; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.arc(0, fy + 3, r * 0.17, 0.25, Math.PI - 0.25); ctx.stroke();
+    }
+    if (c.kind === "golden") text("★", 0, -r - 16, 24, "#ffd94d");
+    if (c.kind === "burnt") {
+      text("BURNT!", 0, -r - 16, 16, "#ff5d7a");
+      // smoke puffs
+      ctx.fillStyle = "rgba(160,160,170,0.5)";
+      for (var s2 = 0; s2 < 3; s2++) {
+        var ph = (elapsed * 0.9 + s2 / 3) % 1;
+        ctx.globalAlpha = 0.55 * (1 - ph);
+        ctx.beginPath();
+        ctx.arc(Math.sin((elapsed + s2) * 3) * 8, -r * 0.6 - ph * 42, 6 + ph * 9, 0, 6.283);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+    }
+    // life ring
+    if (c.kind !== "burnt") {
+      ctx.strokeStyle = urgent ? "#ff5d7a" : "rgba(255,179,217,0.85)";
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.arc(0, 0, r + 9, -Math.PI / 2, -Math.PI / 2 + remain * 6.283);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+  function drawPaw(p) {
+    ctx.save();
+    ctx.translate(p.x, p.y);
+    if (p.phase === "warn") {
+      var k = p.t / 0.95;
+      ctx.strokeStyle = "rgba(255,93,122," + (0.45 + 0.45 * Math.sin(elapsed * 16)) + ")";
+      ctx.lineWidth = 4;
+      ctx.setLineDash([10, 8]);
+      ctx.beginPath(); ctx.arc(0, 0, L.PAW_R, 0, 6.283); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = "rgba(255,93,122,0.14)";
+      ctx.beginPath(); ctx.arc(0, 0, L.PAW_R * k, 0, 6.283); ctx.fill();
+      text("🐾", 0, -L.PAW_R - 16, 26, "#ff5d7a");
+    } else {
+      var drop = Math.min(1, p.t / 0.12);
+      var lift = p.t > 0.32 ? (p.t - 0.32) / 0.23 : 0;
+      var s = 0.5 + 0.5 * drop;
+      ctx.translate(0, -70 * (1 - drop) - 90 * lift);
+      ctx.scale(s, s);
+      ctx.globalAlpha = 1 - lift * 0.7;
+      // paw: big pad + toes
+      ctx.shadowColor = "#ff5d8f"; ctx.shadowBlur = 20;
+      ctx.fillStyle = "#f7c8d8";
+      ctx.beginPath(); ctx.ellipse(0, 14, 40, 32, 0, 0, 6.283); ctx.fill();
+      var toes = [[-42, -18], [-15, -32], [15, -32], [42, -18]];
+      for (var i = 0; i < toes.length; i++) {
+        ctx.beginPath(); ctx.ellipse(toes[i][0], toes[i][1], 15, 19, 0, 0, 6.283); ctx.fill();
+      }
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = "#ff8fb3";
+      ctx.beginPath(); ctx.ellipse(0, 20, 22, 16, 0, 0, 6.283); ctx.fill();
+      for (i = 0; i < toes.length; i++) {
+        ctx.beginPath(); ctx.ellipse(toes[i][0], toes[i][1] + 3, 8, 10, 0, 0, 6.283); ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+    }
+    ctx.restore();
+  }
+  function drawBag() {
+    if (player.invuln > 0 && Math.floor(elapsed * 14) % 2 === 0) ctx.globalAlpha = 0.5;
+    ctx.save();
+    ctx.translate(player.x, player.y);
+    // icing puddle under the tip
+    ctx.fillStyle = player.icing ? "rgba(255,255,255,0.85)" : "rgba(255,255,255,0.3)";
+    ctx.beginPath(); ctx.ellipse(0, 4, player.icing ? 17 : 10, player.icing ? 8 : 5, 0, 0, 6.283); ctx.fill();
+    ctx.rotate(-0.62 + Math.sin(elapsed * 3) * 0.04);
+    // piping bag: cone pointing down to the tip at origin
+    ctx.shadowColor = "#ff5d8f"; ctx.shadowBlur = 18;
+    var g = ctx.createLinearGradient(0, -118, 0, 0);
+    g.addColorStop(0, "#ff8fb3"); g.addColorStop(0.6, "#ff5d8f"); g.addColorStop(1, "#e83e77");
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.quadraticCurveTo(-30, -52, -34, -96);
+    ctx.quadraticCurveTo(-16, -118, 0, -118);
+    ctx.quadraticCurveTo(16, -118, 34, -96);
+    ctx.quadraticCurveTo(30, -52, 0, 0);
+    ctx.closePath(); ctx.fill();
+    ctx.shadowBlur = 0;
+    // twisted top
+    ctx.fillStyle = "#ffd9ec";
+    ctx.beginPath();
+    ctx.moveTo(-15, -112); ctx.lineTo(0, -140); ctx.lineTo(15, -112);
+    ctx.quadraticCurveTo(0, -102, -15, -112);
+    ctx.closePath(); ctx.fill();
+    // stripes + heart
+    ctx.strokeStyle = "rgba(255,255,255,0.65)"; ctx.lineWidth = 5; ctx.lineCap = "round";
+    ctx.beginPath(); ctx.moveTo(-24, -84); ctx.quadraticCurveTo(0, -72, 24, -84); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(-17, -58); ctx.quadraticCurveTo(0, -48, 17, -58); ctx.stroke();
+    text("♥", 0, -92, 24, "#ffffff");
+    // metal nozzle
+    ctx.fillStyle = "#c7d6ea";
+    ctx.beginPath();
+    ctx.moveTo(-8, -20); ctx.lineTo(8, -20); ctx.lineTo(2.5, 0); ctx.lineTo(-2.5, 0);
+    ctx.closePath(); ctx.fill();
+    ctx.restore();
+    ctx.globalAlpha = 1;
+  }
+  function drawHUD() {
+    ctx.fillStyle = "rgba(18,8,32,0.9)";
+    ctx.fillRect(0, 0, WW, L.HUD_H);
+    text("SCORE", 66, 20, 13, "#ffb3d9");
+    text(String(S.score), 66, 48, 30, "#ffffff");
+    text("TIME", WW / 2, 20, 13, "#ffb3d9");
+    text(String(Math.ceil(S.timeLeft)), WW / 2, 48, 32, S.timeLeft <= 10 ? "#ff5d7a" : "#6cf0ff");
+    var hearts = "";
+    for (var i = 0; i < L.MAX_HEARTS; i++) hearts += i < S.hearts ? "♥" : "♡";
+    text(hearts, WW - 70, 30, 26, "#ff5d7a");
+    text("COMBO x" + S.combo, WW - 70, 58, 16, S.combo >= 4 ? "#ffd94d" : "#b18cff");
+    ctx.fillStyle = "rgba(255,255,255,0.14)";
+    ctx.fillRect(0, L.HUD_H - 5, WW, 5);
+    ctx.fillStyle = S.timeLeft <= 10 ? "#ff5d7a" : "#ff5d8f";
+    ctx.fillRect(0, L.HUD_H - 5, WW * (S.timeLeft / L.GAME_TIME), 5);
+  }
+  function drawTitle() {
+    drawScene();
+    ctx.fillStyle = "rgba(14,6,26,0.55)";
+    ctx.fillRect(0, L.HUD_H, WW, WH - L.HUD_H);
+    text("🍪 NEON 🍪", WW / 2, 196, 30, "#ffb3d9");
+    text("GINGERBREAD", WW / 2, 254, 52, "#ffffff");
+    text("Day 89 · 60 seconds of cookie decorating!", WW / 2, 304, 19, "#ffd9ec", "center", 600);
+    text("Drag the piping bag over cookies: 100 x combo", WW / 2, 362, 18, "#e8ecff", "center", 600);
+    text("Chain 4 iced to raise combo to x5 · golden cookies 5x", WW / 2, 394, 17, "#ffd94d", "center", 600);
+    text("Never ice a BURNT cookie — and dodge the cat paw!", WW / 2, 426, 17, "#ff8fb3", "center", 600);
+    var pulse = 1 + Math.sin(elapsed * 4) * 0.04;
+    ctx.save(); ctx.translate(WW / 2, 520); ctx.scale(pulse, pulse);
+    ctx.fillStyle = "#ff5d8f"; rr(-118, -34, 236, 68, 34); ctx.fill();
+    text("▶  START ICING", 0, 2, 25, "#ffffff");
+    ctx.restore();
+    if (S.best > 0) text("Best: " + S.best, WW / 2, 596, 18, "#ffb3d9", "center", 600);
+  }
+  function drawOver() {
+    drawScene();
+    ctx.fillStyle = "rgba(14,6,26,0.62)";
+    ctx.fillRect(0, L.HUD_H, WW, WH - L.HUD_H);
+    text(S.hearts <= 0 ? "COOKIE CRUMBLED!" : "TRAY COMPLETE!", WW / 2, 218, 42, "#ffffff");
+    text("Score " + S.score, WW / 2, 282, 40, "#6cf0ff");
+    text("Cookies iced: " + S.iced + "  (★ " + S.goldenIced + " golden)", WW / 2, 338, 20, "#e8ecff", "center", 600);
+    text("Stale: " + S.stale + "   Burnt iced: " + S.burntIced + "   Paw hits: " + (S.hits - S.burntIced), WW / 2, 370, 18, "#ffd9ec", "center", 600);
+    if (S.flawless) text("FLAWLESS +500 — not a crumb out of place!", WW / 2, 408, 20, "#ffd94d");
+    text("Best: " + S.best, WW / 2, 448, 19, "#ffb3d9", "center", 600);
+    ctx.fillStyle = "#ff5d8f"; rr(WW / 2 - 118, 496, 236, 68, 34); ctx.fill();
+    text("↻  ICE AGAIN", WW / 2, 531, 25, "#ffffff");
+  }
+  function draw() {
+    var dpr = canvas._dpr || 1;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = "#160b24";
+    ctx.fillRect(0, 0, VW, VH);
+    ctx.translate(offX, offY);
+    ctx.scale(scale, scale);
+    if (S.screen === "title") drawTitle();
+    else if (S.screen === "over") drawOver();
+    else drawScene();
+    drawHUD();
+  }
+
+  var last = performance.now();
+  function frame(now) {
+    var dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
+    last = now;
+    if (S.screen !== "playing") elapsed += dt;
+    update(dt);
+    draw();
+    requestAnimationFrame(frame);
+  }
+  // seed a pretty title scene
+  player.x = WW / 2; player.y = 560; player.tx = player.x; player.ty = player.y;
+  spawnCount = 1; spawnCookieAt(WW / 2 - 100, 300, "normal");
+  spawnCount = 2; spawnCookieAt(WW / 2 + 90, 420, "golden");
+  spawnCount = 3; spawnCookieAt(WW / 2 + 40, 205, "normal");
+  spawnCount = 4; spawnCookieAt(WW / 2 - 120, 480, "burnt");
+  cookies[0].progress = 0.55; cookies[1].progress = 0.3;
+  spawnCount = 0;
+  if (AUTO) reset();
+  requestAnimationFrame(frame);
+
+  window.__game = {
+    state: function () {
+      var o = {}; for (var k in S) o[k] = S[k];
+      o.elapsed = elapsed;
+      o.player = { x: player.x, y: player.y, speed: player.speed, icing: player.icing };
+      o.cookieCount = cookies.length;
+      o.paw = paw ? paw.phase : null;
+      o.world = { w: WW, h: WH };
+      return o;
+    },
+    player: player,
+    cookies: function () { return cookies; },
+    start: reset,
+    spawnCookieAt: spawnCookieAt,
+    spawnPawAt: spawnPawAt,
+    clearAll: function () { cookies = []; paw = null; pawTimer = 999; },
+    setChain: function (n) { S.chain = n; S.combo = L.comboForChain(n); },
+    placePlayer: function (x, y) { player.x = x; player.y = y; player.tx = x; player.ty = y; player.invuln = 0; },
+    setCookieAge: function (i, age) { if (cookies[i]) cookies[i].age = age; },
+    setTimeLeft: function (t) { elapsed = L.GAME_TIME - t; S.timeLeft = t; },
+    world: function () { return { w: WW, h: WH }; },
+    setTarget: function (x, y) { var c = L.clampPlayer(x, y, WW); player.tx = c.x; player.ty = c.y; },
+    setElapsed: function (t) { elapsed = t; S.timeLeft = L.timeLeftAt(t); }
+  };
+})();
+</script>
+</body>
+</html>
