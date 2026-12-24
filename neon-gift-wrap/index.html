@@ -1,0 +1,867 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Neon Gift Wrap — Day 90</title>
+<meta name="description" content="Neon Gift Wrap — 60 seconds of Christmas Eve gift wrapping! Drag the tape dispenser over the 3 glowing markers on each present for 100 x combo. Golden presents pay 5x — never tape the coal, and watch for ribbon tangles!">
+<script data-goatcounter="https://raymartin.goatcounter.com/count" async src="//gc.zgo.at/count.js"></script>
+<style>
+html,body{overflow:hidden;position:fixed;width:100%;overscroll-behavior:none}
+html,body{height:100%;margin:0;padding:0;background:#0a1f1a;touch-action:none;-webkit-user-select:none;user-select:none;font-family:'Segoe UI',system-ui,sans-serif}
+#c{position:fixed;inset:0;display:block;touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+/* Neon Gift Wrap — Day 90. A 60-second Christmas Eve wrapping game.
+   DRAG the tape dispenser (arrows/WASD too) and hold its tip over the
+   3 glowing tape markers on each present (~0.35s per strip). All 3
+   strips done = wrapped, 100 x combo. Chain 4 wrapped to raise the
+   combo x1->x5. Every 6th present is GOLDEN (5x). A present left too
+   long goes STALE and resets the combo. COAL lumps (dark, smoking)
+   must never be fully taped — finishing one costs a heart (3).
+   RIBBON TANGLES periodically appear on the table and slow the tape
+   dispenser while you are inside one. Flawless +500. M mutes. */
+if (typeof document !== "undefined") {
+  document.addEventListener("touchmove", function (e) { e.preventDefault(); }, { passive: false });
+}
+
+//LOGIC-START
+var GiftWrapLogic = (function () {
+  var W = 480, H = 720;
+  var GAME_TIME = 60, MAX_HEARTS = 3;
+  var HUD_H = 76;
+  var WRAP_POINTS = 100;
+  var GOLD_EVERY = 6;
+  var FLAWLESS_BONUS = 500;
+  var MARKER_R = 34;
+  var TANGLE_R = 74;
+  var PLAYER_SPEED = 980;
+  var TAPE_SECONDS = 0.35;
+  var MARKERS = [{ x: -36, y: 6 }, { x: 0, y: -12 }, { x: 36, y: 6 }];
+
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  function computeWorld(vw) {
+    var w = Math.round(vw * 0.92);
+    if (w < 480) w = 480;
+    if (w > 1120) w = 1120;
+    return { w: w, h: 720 };
+  }
+  function makeState() {
+    return { screen: "title", score: 0, best: 0, combo: 1, chain: 0,
+      wrapped: 0, goldenWrapped: 0, stale: 0, coalTaped: 0, hits: 0,
+      hearts: MAX_HEARTS, timeLeft: GAME_TIME, flawless: false };
+  }
+  function comboForChain(chain) {
+    var c = 1 + Math.floor(chain / 4);
+    return c > 5 ? 5 : c;
+  }
+  function isGoldenSpawn(n) { return n > 0 && n % GOLD_EVERY === 0; }
+  function isCoalSpawn(n) { return n > 0 && n % 5 === 3 && !isGoldenSpawn(n); }
+  function scorePoints(base, combo, golden) {
+    return base * combo * (golden ? 5 : 1);
+  }
+  function flawlessBonus(hits, wrapped) {
+    return (hits === 0 && wrapped > 0) ? FLAWLESS_BONUS : 0;
+  }
+  function timeLeftAt(elapsed) { return Math.max(0, GAME_TIME - elapsed); }
+  function spawnIntervalAt(t) { return 1.1 - 0.45 * (clamp(t, 0, GAME_TIME) / GAME_TIME); }
+  function presentLifeAt(t) { return 15 - 4 * (clamp(t, 0, GAME_TIME) / GAME_TIME); }
+  function tangleIntervalAt(t) { return 8 - 2.5 * (clamp(t, 0, GAME_TIME) / GAME_TIME); }
+  function maxPresentsAt(ww) { return ww < 680 ? 5 : (ww < 950 ? 7 : 9); }
+  function colsAt(ww) { return ww < 680 ? 3 : (ww < 950 ? 4 : 5); }
+  function slotsFor(ww) {
+    var cols = colsAt(ww), slots = [];
+    var rows = [218, 382, 546];
+    for (var r = 0; r < rows.length; r++) {
+      for (var c = 0; c < cols; c++) {
+        slots.push({ x: Math.round(ww * (c + 0.5) / cols), y: rows[r] });
+      }
+    }
+    return slots;
+  }
+  function clampPlayer(x, y, ww) {
+    return { x: clamp(x, 44, ww - 44), y: clamp(y, HUD_H + 46, 676) };
+  }
+  function dist(ax, ay, bx, by) {
+    var dx = ax - bx, dy = ay - by;
+    return Math.sqrt(dx * dx + dy * dy);
+  }
+  function stepToward(x, y, tx, ty, speed, dt) {
+    var d = dist(x, y, tx, ty);
+    if (d === 0) return { x: x, y: y, arrived: true };
+    var step = speed * dt;
+    if (step >= d) return { x: tx, y: ty, arrived: true };
+    return { x: x + (tx - x) / d * step, y: y + (ty - y) / d * step, arrived: false };
+  }
+  function markerPos(present, i) {
+    return { x: present.x + MARKERS[i].x, y: present.y + MARKERS[i].y };
+  }
+  function tipOnMarker(px, py, present, i) {
+    var m = markerPos(present, i);
+    return dist(px, py, m.x, m.y) < MARKER_R;
+  }
+  function tapeProgressAfter(progress, dt, taping) {
+    if (!taping) return progress;
+    return Math.min(1, progress + dt / TAPE_SECONDS);
+  }
+  function allTaped(present) {
+    return present.tape[0] >= 1 && present.tape[1] >= 1 && present.tape[2] >= 1;
+  }
+  function inTangle(px, py, tangle) {
+    return !!tangle && tangle.phase === "active" && dist(px, py, tangle.x, tangle.y) < TANGLE_R;
+  }
+  function speedFactorAt(px, py, tangle) {
+    return inTangle(px, py, tangle) ? 0.32 : 1;
+  }
+  return { W: W, H: H, GAME_TIME: GAME_TIME, MAX_HEARTS: MAX_HEARTS,
+    HUD_H: HUD_H, WRAP_POINTS: WRAP_POINTS, GOLD_EVERY: GOLD_EVERY,
+    FLAWLESS_BONUS: FLAWLESS_BONUS, MARKER_R: MARKER_R, TANGLE_R: TANGLE_R,
+    PLAYER_SPEED: PLAYER_SPEED, TAPE_SECONDS: TAPE_SECONDS, MARKERS: MARKERS,
+    clamp: clamp, computeWorld: computeWorld, makeState: makeState,
+    comboForChain: comboForChain, isGoldenSpawn: isGoldenSpawn,
+    isCoalSpawn: isCoalSpawn, scorePoints: scorePoints,
+    flawlessBonus: flawlessBonus, timeLeftAt: timeLeftAt,
+    spawnIntervalAt: spawnIntervalAt, presentLifeAt: presentLifeAt,
+    tangleIntervalAt: tangleIntervalAt, maxPresentsAt: maxPresentsAt,
+    colsAt: colsAt, slotsFor: slotsFor, clampPlayer: clampPlayer,
+    dist: dist, stepToward: stepToward, markerPos: markerPos,
+    tipOnMarker: tipOnMarker, tapeProgressAfter: tapeProgressAfter,
+    allTaped: allTaped, inTangle: inTangle, speedFactorAt: speedFactorAt };
+})();
+if (typeof window !== "undefined") window.GiftWrapLogic = GiftWrapLogic;
+//LOGIC-END
+
+(function () {
+  var L = GiftWrapLogic;
+  var canvas = document.getElementById("c");
+  var ctx = canvas.getContext("2d");
+  var VW = 480, VH = 720, scale = 1, offX = 0, offY = 0;
+  var WW = 480, WH = 720;
+  var AUTO = /[?&]auto=1/.test(location.search);
+
+  function resize() {
+    var dpr = Math.min(window.devicePixelRatio || 1, 3);
+    VW = window.innerWidth; VH = window.innerHeight;
+    canvas.width = Math.round(VW * dpr);
+    canvas.height = Math.round(VH * dpr);
+    canvas.style.width = VW + "px";
+    canvas.style.height = VH + "px";
+    var world = L.computeWorld(VW);
+    WW = world.w; WH = world.h;
+    scale = Math.min(VW / WW, VH / WH);
+    offX = (VW - WW * scale) / 2;
+    offY = (VH - WH * scale) / 2;
+    canvas._dpr = dpr;
+  }
+  window.addEventListener("resize", resize);
+  window.addEventListener("orientationchange", resize);
+  resize();
+
+  // ---- audio ----
+  var AC = null, muted = false;
+  function audio() {
+    if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
+    if (AC && AC.state === "suspended") AC.resume();
+    return AC;
+  }
+  function tone(freq, dur, type, vol, slide) {
+    if (muted) return;
+    var ac = audio(); if (!ac) return;
+    var o = ac.createOscillator(), g = ac.createGain();
+    o.type = type || "sine"; o.frequency.value = freq;
+    if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(30, slide), ac.currentTime + dur);
+    g.gain.setValueAtTime(vol || 0.12, ac.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + dur);
+    o.connect(g); g.connect(ac.destination);
+    o.start(); o.stop(ac.currentTime + dur);
+  }
+  function buzz(ms) { if (navigator.vibrate) { try { navigator.vibrate(ms); } catch (e) {} } }
+
+  // ---- state ----
+  var S = L.makeState();
+  try { S.best = parseInt(localStorage.getItem("neon_gift_wrap_best") || "0", 10) || 0; } catch (e) {}
+  var player = { x: 240, y: 640, tx: 240, ty: 640, angle: 0, speed: 0, invuln: 0, taping: false, tangled: false };
+  var presents = [], particles = [], floaters = [], sparkles = [];
+  var tangle = null; // {x,y,phase:'warn'|'active',t}
+  var spawnCount = 0, spawnTimer = 0, tangleTimer = 7, elapsed = 0, overAt = 0;
+  var keys = {};
+  var PAPER = [
+    { body: "#e83e77", dark: "#b81f56", ribbon: "#ffd94d" },
+    { body: "#1fb6a6", dark: "#128578", ribbon: "#ff5d8f" },
+    { body: "#7a5cff", dark: "#5538d6", ribbon: "#6cf0ff" },
+    { body: "#ff8c42", dark: "#d9641e", ribbon: "#8dff9a" },
+    { body: "#2f9df4", dark: "#1a72c4", ribbon: "#ffd94d" }
+  ];
+  for (var i = 0; i < 70; i++) sparkles.push({ x: Math.random(), y: Math.random(), s: 1 + Math.random() * 2.2, ph: Math.random() * 6.28 });
+
+  function reset() {
+    var best = S.best;
+    S = L.makeState(); S.best = best; S.screen = "playing";
+    player.x = WW / 2; player.y = 640; player.tx = player.x; player.ty = player.y;
+    player.invuln = 0; player.taping = false; player.tangled = false;
+    presents = []; particles = []; floaters = []; tangle = null;
+    spawnCount = 0; spawnTimer = 0.15; tangleTimer = 7; elapsed = 0;
+  }
+  function spawnPresentAt(x, y, kind) {
+    var p = { x: x, y: y, kind: kind || "normal",
+      paper: PAPER[spawnCount % PAPER.length],
+      tape: [0, 0, 0], age: 0, life: kind === "coal" ? 9 : L.presentLifeAt(elapsed),
+      pop: 0, wob: Math.random() * 6.28 };
+    presents.push(p);
+    return p;
+  }
+  function spawnPresent() {
+    spawnCount++;
+    var kind = L.isGoldenSpawn(spawnCount) ? "golden" : (L.isCoalSpawn(spawnCount) ? "coal" : "normal");
+    var slots = L.slotsFor(WW);
+    // shuffle slot order, take the first empty one
+    for (var i = slots.length - 1; i > 0; i--) {
+      var j = Math.floor(Math.random() * (i + 1));
+      var tmp = slots[i]; slots[i] = slots[j]; slots[j] = tmp;
+    }
+    for (i = 0; i < slots.length; i++) {
+      var ok = true;
+      for (var k = 0; k < presents.length; k++) {
+        if (L.dist(slots[i].x, slots[i].y, presents[k].x, presents[k].y) < 80) { ok = false; break; }
+      }
+      if (ok) { spawnPresentAt(slots[i].x, slots[i].y, kind); return; }
+    }
+  }
+  function spawnTangleAt(x, y) {
+    tangle = { x: x, y: y, phase: "warn", t: 0 };
+    tone(440, 0.16, "sine", 0.05, 760);
+    return tangle;
+  }
+  function burst(x, y, color, n, spd) {
+    for (var i = 0; i < n; i++) {
+      var a = Math.random() * 6.283, v = (0.3 + Math.random() * 0.7) * (spd || 220);
+      particles.push({ x: x, y: y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 60,
+        life: 0.55 + Math.random() * 0.4, age: 0, color: color, r: 2 + Math.random() * 3.5 });
+    }
+  }
+  function floater(x, y, text, color, big) {
+    floaters.push({ x: x, y: y, text: text, color: color, age: 0, big: !!big });
+  }
+  function finishPresent(p) {
+    if (p.kind === "coal") {
+      S.coalTaped++;
+      loseHeart(p.x, p.y, "COAL! -1 ♥");
+      burst(p.x, p.y, "#555", 26, 200);
+      return;
+    }
+    var golden = p.kind === "golden";
+    var pts = L.scorePoints(L.WRAP_POINTS, S.combo, golden);
+    S.score += pts;
+    S.wrapped++;
+    if (golden) S.goldenWrapped++;
+    S.chain++;
+    var newCombo = L.comboForChain(S.chain);
+    if (newCombo > S.combo) { S.combo = newCombo; floater(player.x, player.y - 96, "COMBO x" + S.combo + "!", "#ffd94d", true); }
+    floater(p.x, p.y - 66, "+" + pts, golden ? "#ffd94d" : "#8dffc8", golden);
+    burst(p.x, p.y, golden ? "#ffd94d" : "#ffffff", golden ? 36 : 24, 280);
+    burst(p.x, p.y, p.paper ? p.paper.ribbon : "#ff5d8f", 12, 200);
+    tone(golden ? 880 : 540 + S.combo * 60, 0.16, "triangle", 0.12, golden ? 1320 : 820);
+    buzz(golden ? 35 : 12);
+  }
+  function loseHeart(x, y, label) {
+    S.hits++;
+    S.hearts--;
+    S.chain = 0; S.combo = 1;
+    player.invuln = 1.6;
+    floater(x, y - 76, label, "#ff5d7a", true);
+    tone(220, 0.35, "sawtooth", 0.1, 70);
+    buzz(80);
+    if (S.hearts <= 0) endGame();
+  }
+  function endGame() {
+    if (S.screen !== "playing") return;
+    var bonus = L.flawlessBonus(S.hits, S.wrapped);
+    S.flawless = bonus > 0;
+    S.score += bonus;
+    S.screen = "over";
+    overAt = performance.now();
+    if (S.score > S.best) {
+      S.best = S.score;
+      try { localStorage.setItem("neon_gift_wrap_best", String(S.best)); } catch (e) {}
+    }
+    tone(660, 0.25, "triangle", 0.12); setTimeout(function () { tone(880, 0.3, "triangle", 0.12); }, 160);
+  }
+
+  // ---- input ----
+  function toWorld(cx, cy) {
+    return { x: (cx - offX) / scale, y: (cy - offY) / scale };
+  }
+  var dragging = false;
+  function pointerDown(cx, cy) {
+    audio();
+    if (S.screen === "title") { reset(); return; }
+    if (S.screen === "over") {
+      if (performance.now() - overAt > 700) reset();
+      return;
+    }
+    dragging = true;
+    var w = toWorld(cx, cy);
+    var c = L.clampPlayer(w.x, w.y, WW);
+    player.tx = c.x; player.ty = c.y;
+  }
+  function pointerMove(cx, cy) {
+    if (!dragging || S.screen !== "playing") return;
+    var w = toWorld(cx, cy);
+    var c = L.clampPlayer(w.x, w.y, WW);
+    player.tx = c.x; player.ty = c.y;
+  }
+  canvas.addEventListener("pointerdown", function (e) { pointerDown(e.clientX, e.clientY); });
+  canvas.addEventListener("pointermove", function (e) { pointerMove(e.clientX, e.clientY); });
+  window.addEventListener("pointerup", function () { dragging = false; });
+  window.addEventListener("keydown", function (e) {
+    keys[e.key.toLowerCase()] = true;
+    if (e.key.toLowerCase() === "m") muted = !muted;
+    if ((e.key === " " || e.key === "Enter") && S.screen !== "playing") pointerDown(VW / 2, VH / 2);
+    if (["arrowup", "arrowdown", "arrowleft", "arrowright", " "].indexOf(e.key.toLowerCase()) >= 0) e.preventDefault();
+  });
+  window.addEventListener("keyup", function (e) { keys[e.key.toLowerCase()] = false; });
+
+  // ---- update ----
+  function update(dt) {
+    for (var i = particles.length - 1; i >= 0; i--) {
+      var p = particles[i]; p.age += dt;
+      p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 420 * dt;
+      if (p.age >= p.life) particles.splice(i, 1);
+    }
+    for (i = floaters.length - 1; i >= 0; i--) {
+      floaters[i].age += dt; floaters[i].y -= 46 * dt;
+      if (floaters[i].age > 1.05) floaters.splice(i, 1);
+    }
+    if (S.screen !== "playing") return;
+    elapsed += dt;
+    S.timeLeft = L.timeLeftAt(elapsed);
+    if (S.timeLeft <= 0) { endGame(); return; }
+
+    if (AUTO) {
+      var target = null, bd = 1e9;
+      for (i = 0; i < presents.length; i++) {
+        var pr = presents[i];
+        if (pr.kind === "coal") continue;
+        for (var m = 0; m < 3; m++) {
+          if (pr.tape[m] >= 1) continue;
+          var mp = L.markerPos(pr, m);
+          var done = (pr.tape[0] >= 1) + (pr.tape[1] >= 1) + (pr.tape[2] >= 1);
+          var dd = L.dist(player.x, player.y, mp.x, mp.y)
+            - (pr.kind === "golden" ? 220 : 0)
+            - done * 140
+            - (1 - pr.age / pr.life < 0.3 ? 120 : 0);
+          if (dd < bd) { bd = dd; target = mp; }
+        }
+      }
+      if (target) { player.tx = target.x; player.ty = target.y; }
+      // steer the destination clear of coal markers
+      for (i = 0; i < presents.length; i++) {
+        if (presents[i].kind !== "coal") continue;
+        for (m = 0; m < 3; m++) {
+          var cm = L.markerPos(presents[i], m);
+          if (L.dist(player.tx, player.ty, cm.x, cm.y) < 52) {
+            player.tx += player.tx < cm.x ? -64 : 64;
+            player.ty += player.ty < cm.y ? -36 : 36;
+          }
+        }
+      }
+      var ac = L.clampPlayer(player.tx, player.ty, WW);
+      player.tx = ac.x; player.ty = ac.y;
+    }
+    var kx = (keys["arrowright"] || keys["d"] ? 1 : 0) - (keys["arrowleft"] || keys["a"] ? 1 : 0);
+    var ky = (keys["arrowdown"] || keys["s"] ? 1 : 0) - (keys["arrowup"] || keys["w"] ? 1 : 0);
+    if (kx || ky) {
+      var kc = L.clampPlayer(player.x + kx * 280, player.y + ky * 280, WW);
+      player.tx = kc.x; player.ty = kc.y;
+    }
+
+    if (player.invuln > 0) player.invuln -= dt;
+    var wasTangled = player.tangled;
+    player.tangled = L.inTangle(player.x, player.y, tangle);
+    if (player.tangled && !wasTangled) {
+      floater(player.x, player.y - 92, "TANGLED! SLOW!", "#ff8fb3", false);
+      tone(330, 0.2, "sine", 0.07, 180);
+    }
+    var before = { x: player.x, y: player.y };
+    var step = L.stepToward(player.x, player.y, player.tx, player.ty,
+      L.PLAYER_SPEED * L.speedFactorAt(player.x, player.y, tangle), dt);
+    player.x = step.x; player.y = step.y;
+    var moved = L.dist(before.x, before.y, player.x, player.y);
+    player.speed = dt > 0 ? moved / dt : 0;
+    if (moved > 1.2) {
+      var want = Math.atan2(player.y - before.y, player.x - before.x);
+      var diff = want - player.angle;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      player.angle += diff * Math.min(1, dt * 10);
+    }
+
+    spawnTimer -= dt;
+    if (spawnTimer <= 0) {
+      if (presents.length < L.maxPresentsAt(WW)) spawnPresent();
+      spawnTimer = L.spawnIntervalAt(elapsed);
+    }
+    tangleTimer -= dt;
+    if (tangleTimer <= 0 && !tangle) {
+      var slots = L.slotsFor(WW);
+      var sl = slots[Math.floor(Math.random() * slots.length)];
+      spawnTangleAt(sl.x, sl.y);
+      tangleTimer = L.tangleIntervalAt(elapsed);
+    }
+    if (tangle) {
+      tangle.t += dt;
+      if (tangle.phase === "warn" && tangle.t >= 0.85) {
+        tangle.phase = "active"; tangle.t = 0;
+        tone(260, 0.22, "sawtooth", 0.06, 140);
+      } else if (tangle.phase === "active" && tangle.t >= 3.6) {
+        tangle = null;
+      }
+    }
+
+    // taping: only the closest incomplete marker under the tip fills
+    player.taping = false;
+    var bestP = null, bestM = -1, bestD = 1e9;
+    for (i = 0; i < presents.length; i++) {
+      for (var mm = 0; mm < 3; mm++) {
+        if (presents[i].tape[mm] >= 1) continue;
+        if (!L.tipOnMarker(player.x, player.y, presents[i], mm)) continue;
+        var mp2 = L.markerPos(presents[i], mm);
+        var d2 = L.dist(player.x, player.y, mp2.x, mp2.y);
+        if (d2 < bestD) { bestD = d2; bestP = presents[i]; bestM = mm; }
+      }
+    }
+    if (bestP) {
+      player.taping = true;
+      var prev = bestP.tape[bestM];
+      bestP.tape[bestM] = L.tapeProgressAfter(prev, dt, true);
+      if (Math.random() < 0.5) {
+        particles.push({ x: player.x + (Math.random() - 0.5) * 24, y: player.y + (Math.random() - 0.5) * 24,
+          vx: (Math.random() - 0.5) * 60, vy: -20 - Math.random() * 40,
+          life: 0.35, age: 0, color: "#bffcff", r: 2 + Math.random() * 2.6 });
+      }
+      if (prev < 1 && bestP.tape[bestM] >= 1) {
+        tone(700 + bestM * 140, 0.1, "triangle", 0.09, 1050);
+        buzz(10);
+        var mp3 = L.markerPos(bestP, bestM);
+        burst(mp3.x, mp3.y, "#bffcff", 8, 140);
+      }
+      if (L.allTaped(bestP)) {
+        presents.splice(presents.indexOf(bestP), 1);
+        finishPresent(bestP);
+        if (S.screen !== "playing") return;
+      }
+    }
+
+    for (i = presents.length - 1; i >= 0; i--) {
+      var c = presents[i];
+      c.age += dt;
+      c.pop = Math.min(1, c.pop + dt * 3.2);
+      if (c.age >= c.life) {
+        presents.splice(i, 1);
+        if (c.kind !== "coal") {
+          S.stale++;
+          S.chain = 0; S.combo = 1;
+          floater(c.x, c.y - 58, "STALE!", "#c9a06a", false);
+          burst(c.x, c.y, "#c9a06a", 12, 150);
+          tone(300, 0.2, "sine", 0.07, 160);
+        }
+      }
+    }
+  }
+
+  // ---- draw ----
+  function rr(x, y, w, h, r) {
+    r = Math.max(0, Math.min(r, w / 2, h / 2));
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+  function text(str, x, y, size, color, align, weight) {
+    ctx.font = (weight || 800) + " " + size + "px 'Segoe UI',system-ui,sans-serif";
+    ctx.textAlign = align || "center";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = color;
+    ctx.fillText(str, x, y);
+  }
+  function drawScene() {
+    var g = ctx.createLinearGradient(0, 0, 0, WH);
+    g.addColorStop(0, "#0e2f26"); g.addColorStop(1, "#0a1f1a");
+    ctx.fillStyle = g; ctx.fillRect(0, 0, WW, WH);
+    for (var i = 0; i < sparkles.length; i++) {
+      var sp = sparkles[i];
+      ctx.globalAlpha = 0.3 + 0.3 * Math.sin(elapsed * 2 + sp.ph);
+      ctx.fillStyle = "#d8ffe9";
+      ctx.beginPath(); ctx.arc(sp.x * WW, sp.y * WH, sp.s, 0, 6.283); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    // wrapping table
+    var trayX = 26, trayY = L.HUD_H + 18, trayW = WW - 52, trayH = WH - L.HUD_H - 44;
+    ctx.shadowColor = "rgba(46,230,168,0.35)"; ctx.shadowBlur = 24;
+    var tg = ctx.createLinearGradient(0, trayY, 0, trayY + trayH);
+    tg.addColorStop(0, "#17503f"); tg.addColorStop(1, "#103a2e");
+    ctx.fillStyle = tg;
+    rr(trayX, trayY, trayW, trayH, 26); ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = "rgba(141,255,200,0.5)"; ctx.lineWidth = 3;
+    rr(trayX + 8, trayY + 8, trayW - 16, trayH - 16, 20); ctx.stroke();
+    // empty slot outlines
+    var slots = L.slotsFor(WW);
+    ctx.strokeStyle = "rgba(255,255,255,0.13)"; ctx.lineWidth = 2;
+    ctx.setLineDash([7, 7]);
+    for (i = 0; i < slots.length; i++) {
+      rr(slots[i].x - 54, slots[i].y - 48, 108, 96, 12); ctx.stroke();
+    }
+    ctx.setLineDash([]);
+    // string lights along the top of the table
+    var bulbCols = ["#ff5d8f", "#ffd94d", "#6cf0ff", "#8dff9a", "#b18cff"];
+    ctx.strokeStyle = "rgba(255,255,255,0.25)"; ctx.lineWidth = 2;
+    ctx.beginPath();
+    for (var lx = trayX + 16; lx <= trayX + trayW - 16; lx += 8) {
+      var ly = trayY + 14 + Math.sin((lx - trayX) / 46) * 7;
+      if (lx === trayX + 16) ctx.moveTo(lx, ly); else ctx.lineTo(lx, ly);
+    }
+    ctx.stroke();
+    var bi = 0;
+    for (lx = trayX + 34; lx < trayX + trayW - 16; lx += 46) {
+      ly = trayY + 14 + Math.sin((lx - trayX) / 46) * 7;
+      ctx.fillStyle = bulbCols[bi % bulbCols.length];
+      ctx.shadowColor = bulbCols[bi % bulbCols.length]; ctx.shadowBlur = 12;
+      ctx.beginPath(); ctx.arc(lx, ly + 7, 5.5, 0, 6.283); ctx.fill();
+      bi++;
+    }
+    ctx.shadowBlur = 0;
+    if (tangle) drawTangle(tangle);
+    for (i = 0; i < presents.length; i++) drawPresent(presents[i]);
+    drawDispenser();
+    for (i = 0; i < particles.length; i++) {
+      var p = particles[i];
+      ctx.globalAlpha = Math.max(0, 1 - p.age / p.life);
+      ctx.fillStyle = p.color;
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, 6.283); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    for (i = 0; i < floaters.length; i++) {
+      var fl = floaters[i];
+      ctx.globalAlpha = Math.max(0, 1 - fl.age / 1.05);
+      text(fl.text, fl.x, fl.y, fl.big ? 30 : 22, fl.color);
+    }
+    ctx.globalAlpha = 1;
+  }
+  function drawTangle(t) {
+    ctx.save();
+    ctx.translate(t.x, t.y);
+    if (t.phase === "warn") {
+      var k = t.t / 0.85;
+      ctx.strokeStyle = "rgba(255,93,143," + (0.45 + 0.45 * Math.sin(elapsed * 16)) + ")";
+      ctx.lineWidth = 4;
+      ctx.setLineDash([10, 8]);
+      ctx.beginPath(); ctx.arc(0, 0, L.TANGLE_R, 0, 6.283); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = "rgba(255,93,143,0.13)";
+      ctx.beginPath(); ctx.arc(0, 0, L.TANGLE_R * k, 0, 6.283); ctx.fill();
+      text("🎀", 0, -L.TANGLE_R - 14, 24, "#ff8fb3");
+    } else {
+      ctx.fillStyle = "rgba(255,93,143,0.13)";
+      ctx.beginPath(); ctx.arc(0, 0, L.TANGLE_R, 0, 6.283); ctx.fill();
+      ctx.strokeStyle = "rgba(255,143,179,0.75)"; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.arc(0, 0, L.TANGLE_R, 0, 6.283); ctx.stroke();
+      // swirly ribbon loops
+      var cols = ["#ff5d8f", "#ffd94d", "#6cf0ff", "#b18cff"];
+      ctx.lineCap = "round";
+      for (var i = 0; i < 4; i++) {
+        ctx.strokeStyle = cols[i]; ctx.lineWidth = 6;
+        ctx.globalAlpha = 0.85;
+        ctx.beginPath();
+        for (var a = 0; a <= 6.283; a += 0.35) {
+          var rad = 16 + i * 14 + Math.sin(a * 3 + elapsed * 2.4 + i) * 6;
+          var x = Math.cos(a + i * 1.4) * rad, y = Math.sin(a + i * 1.4) * rad * 0.78;
+          if (a === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+      text("TANGLE!", 0, -L.TANGLE_R - 14, 15, "#ff8fb3");
+    }
+    ctx.restore();
+  }
+  function drawPresent(p) {
+    var remain = 1 - p.age / p.life;
+    var urgent = p.kind !== "coal" && remain < 0.28;
+    var s = 0.4 + 0.6 * p.pop;
+    ctx.save();
+    ctx.translate(p.x, p.y + Math.sin(elapsed * 2.4 + p.wob) * 2);
+    ctx.scale(s, s);
+    // shadow
+    ctx.fillStyle = "rgba(0,0,0,0.35)";
+    ctx.beginPath(); ctx.ellipse(3, 50, 54, 10, 0, 0, 6.283); ctx.fill();
+    if (p.kind === "coal") {
+      // lumpy coal cluster
+      ctx.shadowColor = "#000"; ctx.shadowBlur = 14;
+      var lumps = [[-30, 18, 30], [0, 2, 38], [32, 18, 28], [-14, -22, 26], [18, -18, 24]];
+      for (var i = 0; i < lumps.length; i++) {
+        var g2 = ctx.createRadialGradient(lumps[i][0] - 8, lumps[i][1] - 10, 4, lumps[i][0], lumps[i][1], lumps[i][2]);
+        g2.addColorStop(0, "#4d4d58"); g2.addColorStop(0.65, "#26262e"); g2.addColorStop(1, "#101014");
+        ctx.fillStyle = g2;
+        ctx.beginPath();
+        for (var a = 0; a < 7; a++) {
+          var ang = a / 7 * 6.283 + i;
+          var rad = lumps[i][2] * (0.82 + 0.18 * Math.sin(a * 2.7 + i * 3));
+          var x = lumps[i][0] + Math.cos(ang) * rad, y = lumps[i][1] + Math.sin(ang) * rad * 0.85;
+          if (a === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+        ctx.closePath(); ctx.fill();
+      }
+      ctx.shadowBlur = 0;
+      text("COAL!", 0, -66, 17, "#ff5d7a");
+      ctx.fillStyle = "rgba(160,160,170,0.5)";
+      for (var s2 = 0; s2 < 3; s2++) {
+        var ph = (elapsed * 0.9 + s2 / 3) % 1;
+        ctx.globalAlpha = 0.55 * (1 - ph);
+        ctx.beginPath();
+        ctx.arc(Math.sin((elapsed + s2) * 3) * 9, -38 - ph * 40, 6 + ph * 9, 0, 6.283);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+    } else {
+      var paper = p.kind === "golden"
+        ? { body: "#f5b93e", dark: "#c97f14", ribbon: "#ff5d8f" } : p.paper;
+      ctx.shadowColor = p.kind === "golden" ? "#ffd94d" : paper.body;
+      ctx.shadowBlur = p.kind === "golden" ? 28 : 13;
+      var g = ctx.createLinearGradient(0, -48, 0, 48);
+      g.addColorStop(0, paper.body); g.addColorStop(1, paper.dark);
+      ctx.fillStyle = g;
+      rr(-52, -40, 104, 88, 10); ctx.fill();
+      ctx.shadowBlur = 0;
+      // lid
+      ctx.fillStyle = paper.dark;
+      rr(-56, -52, 112, 20, 8); ctx.fill();
+      // paper dots
+      ctx.fillStyle = "rgba(255,255,255,0.28)";
+      for (var dx = -36; dx <= 36; dx += 18) {
+        for (var dy = -18; dy <= 34; dy += 18) {
+          ctx.beginPath(); ctx.arc(dx + ((dy / 18) % 2 ? 8 : 0), dy, 3, 0, 6.283); ctx.fill();
+        }
+      }
+      // ribbon cross (behind tape strips)
+      ctx.fillStyle = paper.ribbon;
+      ctx.fillRect(-7, -52, 14, 100);
+      ctx.fillRect(-52, -4, 104, 13);
+      // bow
+      ctx.save();
+      ctx.translate(0, -58);
+      ctx.fillStyle = paper.ribbon;
+      ctx.beginPath(); ctx.ellipse(-17, 0, 19, 10, -0.45, 0, 6.283); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(17, 0, 19, 10, 0.45, 0, 6.283); ctx.fill();
+      ctx.beginPath(); ctx.arc(0, 0, 8, 0, 6.283); ctx.fill();
+      ctx.restore();
+      if (p.kind === "golden") text("★", 0, -88, 24, "#ffd94d");
+    }
+    // tape strips already done
+    for (var m = 0; m < 3; m++) {
+      if (p.tape[m] >= 1) {
+        var mp = L.MARKERS[m];
+        ctx.fillStyle = "rgba(190,252,255,0.75)";
+        ctx.fillRect(mp.x - 10, -48, 20, 96);
+        ctx.strokeStyle = "rgba(255,255,255,0.8)"; ctx.lineWidth = 2;
+        ctx.strokeRect(mp.x - 10, -48, 20, 96);
+        text("✓", mp.x, mp.y, 20, "#0a5a4a");
+      }
+    }
+    // glowing markers still to tape
+    for (m = 0; m < 3; m++) {
+      if (p.tape[m] >= 1) continue;
+      var mk = L.MARKERS[m];
+      var pulse = 1 + Math.sin(elapsed * 5 + m * 1.3) * 0.12;
+      ctx.save();
+      ctx.translate(mk.x, mk.y);
+      ctx.scale(pulse, pulse);
+      ctx.fillStyle = p.kind === "coal" ? "rgba(255,93,122,0.25)" : "rgba(108,240,255,0.28)";
+      ctx.beginPath(); ctx.arc(0, 0, 17, 0, 6.283); ctx.fill();
+      ctx.strokeStyle = p.kind === "coal" ? "#ff5d7a" : "#6cf0ff";
+      ctx.lineWidth = 3;
+      ctx.setLineDash([6, 5]);
+      ctx.beginPath(); ctx.arc(0, 0, 17, 0, 6.283); ctx.stroke();
+      ctx.setLineDash([]);
+      if (p.tape[m] > 0) {
+        ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 5; ctx.lineCap = "round";
+        ctx.beginPath();
+        ctx.arc(0, 0, 17, -Math.PI / 2, -Math.PI / 2 + p.tape[m] * 6.283);
+        ctx.stroke();
+      }
+      if (p.kind === "coal") text("✕", 0, 1, 16, "#ff5d7a");
+      else { ctx.fillStyle = "rgba(230,252,255,0.9)"; ctx.fillRect(-9, -6, 18, 12);
+        ctx.strokeStyle = "#6cf0ff"; ctx.lineWidth = 2; ctx.strokeRect(-9, -6, 18, 12); }
+      ctx.restore();
+    }
+    // life bar
+    if (p.kind !== "coal") {
+      ctx.fillStyle = "rgba(0,0,0,0.4)";
+      rr(-46, 56, 92, 8, 4); ctx.fill();
+      ctx.fillStyle = urgent ? "#ff5d7a" : "#8dffc8";
+      if (remain > 0) { rr(-46, 56, 92 * remain, 8, 4); ctx.fill(); }
+    }
+    ctx.restore();
+  }
+  function drawDispenser() {
+    if (player.invuln > 0 && Math.floor(elapsed * 14) % 2 === 0) ctx.globalAlpha = 0.5;
+    ctx.save();
+    ctx.translate(player.x, player.y);
+    // tape tip glow at the exact point
+    ctx.fillStyle = player.taping ? "rgba(190,252,255,0.95)" : "rgba(190,252,255,0.45)";
+    ctx.beginPath(); ctx.ellipse(0, 2, player.taping ? 16 : 10, player.taping ? 8 : 5, 0, 0, 6.283); ctx.fill();
+    ctx.rotate(0.5 + Math.sin(elapsed * 3) * 0.04);
+    // tape strip from roll down to the tip
+    ctx.fillStyle = "rgba(190,252,255,0.8)";
+    ctx.beginPath();
+    ctx.moveTo(-3, 0); ctx.lineTo(9, -34); ctx.lineTo(20, -30); ctx.lineTo(5, 0);
+    ctx.closePath(); ctx.fill();
+    // dispenser body
+    ctx.shadowColor = "#2ee6a8"; ctx.shadowBlur = 18;
+    var g = ctx.createLinearGradient(0, -96, 0, -20);
+    g.addColorStop(0, "#2ee6a8"); g.addColorStop(1, "#128578");
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.moveTo(2, -8);
+    ctx.quadraticCurveTo(38, -22, 40, -58);
+    ctx.quadraticCurveTo(40, -96, 2, -98);
+    ctx.quadraticCurveTo(-36, -96, -34, -58);
+    ctx.quadraticCurveTo(-30, -24, 2, -8);
+    ctx.closePath(); ctx.fill();
+    ctx.shadowBlur = 0;
+    // tape roll (donut)
+    ctx.fillStyle = "#e8fbff";
+    ctx.beginPath(); ctx.arc(2, -62, 27, 0, 6.283); ctx.fill();
+    ctx.strokeStyle = "rgba(18,133,120,0.5)"; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(2, -62, 20, 0, 6.283); ctx.stroke();
+    ctx.beginPath(); ctx.arc(2, -62, 13, 0, 6.283); ctx.stroke();
+    ctx.fillStyle = "#0e2f26";
+    ctx.beginPath(); ctx.arc(2, -62, 9, 0, 6.283); ctx.fill();
+    // serrated cutter at the tip
+    ctx.fillStyle = "#c7d6ea";
+    ctx.beginPath();
+    ctx.moveTo(-8, -16); ctx.lineTo(12, -16);
+    for (var i = 0; i < 5; i++) {
+      ctx.lineTo(8 - i * 4, -6);
+      ctx.lineTo(6 - i * 4, -12);
+    }
+    ctx.closePath(); ctx.fill();
+    text("🎁", 2, -88, 17, "#ffffff");
+    ctx.restore();
+    ctx.globalAlpha = 1;
+  }
+  function drawHUD() {
+    ctx.fillStyle = "rgba(8,26,20,0.92)";
+    ctx.fillRect(0, 0, WW, L.HUD_H);
+    text("SCORE", 66, 20, 13, "#8dffc8");
+    text(String(S.score), 66, 48, 30, "#ffffff");
+    text("TIME", WW / 2, 20, 13, "#8dffc8");
+    text(String(Math.ceil(S.timeLeft)), WW / 2, 48, 32, S.timeLeft <= 10 ? "#ff5d7a" : "#6cf0ff");
+    var hearts = "";
+    for (var i = 0; i < L.MAX_HEARTS; i++) hearts += i < S.hearts ? "♥" : "♡";
+    text(hearts, WW - 70, 30, 26, "#ff5d7a");
+    text("COMBO x" + S.combo, WW - 70, 58, 16, S.combo >= 4 ? "#ffd94d" : "#b18cff");
+    ctx.fillStyle = "rgba(255,255,255,0.14)";
+    ctx.fillRect(0, L.HUD_H - 5, WW, 5);
+    ctx.fillStyle = S.timeLeft <= 10 ? "#ff5d7a" : "#2ee6a8";
+    ctx.fillRect(0, L.HUD_H - 5, WW * (S.timeLeft / L.GAME_TIME), 5);
+  }
+  function drawTitle() {
+    drawScene();
+    ctx.fillStyle = "rgba(6,20,15,0.55)";
+    ctx.fillRect(0, L.HUD_H, WW, WH - L.HUD_H);
+    text("🎁 NEON 🎁", WW / 2, 196, 30, "#8dffc8");
+    text("GIFT WRAP", WW / 2, 254, 54, "#ffffff");
+    text("Day 90 · 60 seconds of Christmas Eve wrapping!", WW / 2, 304, 18, "#d8ffe9", "center", 600);
+    text("Hold tape over each present's 3 markers: 100 x combo", WW / 2, 362, 16, "#e8ecff", "center", 600);
+    text("Chain 4 wrapped = combo x5 · golden presents 5x", WW / 2, 394, 16, "#ffd94d", "center", 600);
+    text("Never tape the COAL — tangles slow you down!", WW / 2, 426, 16, "#ff8fb3", "center", 600);
+    var pulse = 1 + Math.sin(elapsed * 4) * 0.04;
+    ctx.save(); ctx.translate(WW / 2, 520); ctx.scale(pulse, pulse);
+    ctx.fillStyle = "#e83e77"; rr(-128, -34, 256, 68, 34); ctx.fill();
+    text("▶  START WRAPPING", 0, 2, 23, "#ffffff");
+    ctx.restore();
+    if (S.best > 0) text("Best: " + S.best, WW / 2, 596, 18, "#8dffc8", "center", 600);
+  }
+  function drawOver() {
+    drawScene();
+    ctx.fillStyle = "rgba(6,20,15,0.62)";
+    ctx.fillRect(0, L.HUD_H, WW, WH - L.HUD_H);
+    text(S.hearts <= 0 ? "TANGLED UP!" : "WRAPPING DONE!", WW / 2, 218, 42, "#ffffff");
+    text("Score " + S.score, WW / 2, 282, 40, "#6cf0ff");
+    text("Presents wrapped: " + S.wrapped + "  (★ " + S.goldenWrapped + " golden)", WW / 2, 338, 20, "#e8ecff", "center", 600);
+    text("Stale: " + S.stale + "   Coal taped: " + S.coalTaped, WW / 2, 370, 18, "#d8ffe9", "center", 600);
+    if (S.flawless) text("FLAWLESS +500 — every bow perfect!", WW / 2, 408, 20, "#ffd94d");
+    text("Best: " + S.best, WW / 2, 448, 19, "#8dffc8", "center", 600);
+    ctx.fillStyle = "#e83e77"; rr(WW / 2 - 128, 496, 256, 68, 34); ctx.fill();
+    text("↻  WRAP AGAIN", WW / 2, 531, 24, "#ffffff");
+  }
+  function draw() {
+    var dpr = canvas._dpr || 1;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = "#0a1f1a";
+    ctx.fillRect(0, 0, VW, VH);
+    ctx.translate(offX, offY);
+    ctx.scale(scale, scale);
+    if (S.screen === "title") drawTitle();
+    else if (S.screen === "over") drawOver();
+    else drawScene();
+    drawHUD();
+  }
+
+  var last = performance.now();
+  function frame(now) {
+    var dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
+    last = now;
+    if (S.screen !== "playing") elapsed += dt;
+    update(dt);
+    draw();
+    requestAnimationFrame(frame);
+  }
+  // seed a pretty title scene
+  player.x = WW / 2; player.y = 640; player.tx = player.x; player.ty = player.y;
+  var seedSlots = L.slotsFor(WW);
+  spawnCount = 1; spawnPresentAt(seedSlots[0].x, seedSlots[0].y, "normal");
+  spawnCount = 2; spawnPresentAt(seedSlots[4].x, seedSlots[4].y, "golden");
+  spawnCount = 3; spawnPresentAt(seedSlots[2].x, seedSlots[2].y, "normal");
+  spawnCount = 4; spawnPresentAt(seedSlots[6].x, seedSlots[6].y, "coal");
+  presents[0].tape = [1, 0.6, 0]; presents[1].tape = [1, 0, 0];
+  spawnCount = 0;
+  if (AUTO) reset();
+  requestAnimationFrame(frame);
+
+  window.__game = {
+    state: function () {
+      var o = {}; for (var k in S) o[k] = S[k];
+      o.elapsed = elapsed;
+      o.player = { x: player.x, y: player.y, speed: player.speed, taping: player.taping, tangled: player.tangled };
+      o.presentCount = presents.length;
+      o.tangle = tangle ? tangle.phase : null;
+      o.world = { w: WW, h: WH };
+      return o;
+    },
+    player: player,
+    presents: function () { return presents; },
+    start: reset,
+    spawnPresentAt: spawnPresentAt,
+    spawnTangleAt: spawnTangleAt,
+    clearAll: function () { presents = []; tangle = null; tangleTimer = 999; spawnTimer = 999; },
+    setChain: function (n) { S.chain = n; S.combo = L.comboForChain(n); },
+    placePlayer: function (x, y) { player.x = x; player.y = y; player.tx = x; player.ty = y; player.invuln = 0; },
+    setPresentAge: function (i, age) { if (presents[i]) presents[i].age = age; },
+    setTimeLeft: function (t) { elapsed = L.GAME_TIME - t; S.timeLeft = t; },
+    world: function () { return { w: WW, h: WH }; },
+    setTarget: function (x, y) { var c = L.clampPlayer(x, y, WW); player.tx = c.x; player.ty = c.y; },
+    setElapsed: function (t) { elapsed = t; S.timeLeft = L.timeLeftAt(t); }
+  };
+})();
+</script>
+</body>
+</html>
