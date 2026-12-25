@@ -1,0 +1,859 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Neon Snowman — Day 91</title>
+<meta name="description" content="Neon Snowman — 60 seconds of snowball rolling! Drag to roll your growing snowball over snow piles, carrots, scarves and ornaments for 100 x combo. Golden snowflakes pay 5x — but never roll through a campfire!">
+<script data-goatcounter="https://raymartin.goatcounter.com/count" async src="//gc.zgo.at/count.js"></script>
+<style>
+html,body{overflow:hidden;position:fixed;width:100%;overscroll-behavior:none}
+html,body{height:100%;margin:0;padding:0;background:#0a1430;touch-action:none;-webkit-user-select:none;user-select:none;font-family:'Segoe UI',system-ui,sans-serif}
+#c{position:fixed;inset:0;display:block;touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+/* Neon Snowman — Day 91. A 60-second snowball-rolling game.
+   DRAG (arrows/WASD too) to roll your growing snowball around a neon
+   snowy field. Roll over glowing snow piles and snowman parts (carrot,
+   scarf, coal buttons, ornaments) to collect them for 100 x combo and
+   grow bigger. Chain 4 pickups raises the combo x1->x5. Every 6th
+   pickup is a GOLDEN snowflake (5x). Pickups left too long MELT away
+   (combo reset, no heart loss). Glowing CAMPFIRES melt you: -1 heart
+   (3), shrink, combo reset, brief invulnerability. Flawless +500.
+   M mutes. */
+if (typeof document !== "undefined") {
+  document.addEventListener("touchmove", function (e) { e.preventDefault(); }, { passive: false });
+}
+
+//LOGIC-START
+var SnowmanLogic = (function () {
+  var W = 480, H = 720;
+  var GAME_TIME = 60, MAX_HEARTS = 3;
+  var HUD_H = 76;
+  var PICKUP_POINTS = 100;
+  var GOLD_EVERY = 6;
+  var FLAWLESS_BONUS = 500;
+  var PLAYER_SPEED = 760;
+  var START_R = 27, MAX_R = 56, GROW_PER = 3;
+  var PICKUP_R = 25;
+  var FIRE_R = 40;
+  var KINDS = ["snowpile", "carrot", "scarf", "coal", "ornament"];
+
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  function computeWorld(vw) {
+    var w = Math.round(vw * 0.92);
+    if (w < 480) w = 480;
+    if (w > 1120) w = 1120;
+    return { w: w, h: 720 };
+  }
+  function makeState() {
+    return { screen: "title", score: 0, best: 0, combo: 1, chain: 0,
+      collected: 0, goldenCollected: 0, melted: 0, hits: 0,
+      hearts: MAX_HEARTS, timeLeft: GAME_TIME, flawless: false };
+  }
+  function comboForChain(chain) {
+    var c = 1 + Math.floor(chain / 4);
+    return c > 5 ? 5 : c;
+  }
+  function isGoldenSpawn(n) { return n > 0 && n % GOLD_EVERY === 0; }
+  function kindForSpawn(n) {
+    if (isGoldenSpawn(n)) return "golden";
+    return KINDS[(n - 1) % KINDS.length];
+  }
+  function scorePoints(base, combo, golden) {
+    return base * combo * (golden ? 5 : 1);
+  }
+  function flawlessBonus(hits, collected) {
+    return (hits === 0 && collected > 0) ? FLAWLESS_BONUS : 0;
+  }
+  function timeLeftAt(elapsed) { return Math.max(0, GAME_TIME - elapsed); }
+  function spawnIntervalAt(t) { return 0.95 - 0.4 * (clamp(t, 0, GAME_TIME) / GAME_TIME); }
+  function pickupLifeAt(t) { return 13 - 4 * (clamp(t, 0, GAME_TIME) / GAME_TIME); }
+  function maxPickupsAt(ww) { return ww < 680 ? 6 : (ww < 950 ? 8 : 10); }
+  function fireCountAt(ww) { return ww < 680 ? 2 : 3; }
+  function radiusAfter(r, golden) {
+    return Math.min(MAX_R, r + GROW_PER * (golden ? 2 : 1));
+  }
+  function radiusAfterFire(r) { return Math.max(START_R, Math.round(r * 0.55)); }
+  function clampPlayer(x, y, ww) {
+    return { x: clamp(x, 46, ww - 46), y: clamp(y, HUD_H + 52, 672) };
+  }
+  function dist(ax, ay, bx, by) {
+    var dx = ax - bx, dy = ay - by;
+    return Math.sqrt(dx * dx + dy * dy);
+  }
+  function stepToward(x, y, tx, ty, speed, dt) {
+    var d = dist(x, y, tx, ty);
+    if (d === 0) return { x: x, y: y, arrived: true };
+    var step = speed * dt;
+    if (step >= d) return { x: tx, y: ty, arrived: true };
+    return { x: x + (tx - x) / d * step, y: y + (ty - y) / d * step, arrived: false };
+  }
+  function touchesPickup(px, py, pr, pickup) {
+    return dist(px, py, pickup.x, pickup.y) < pr + PICKUP_R;
+  }
+  function touchesFire(px, py, pr, fire) {
+    return dist(px, py, fire.x, fire.y) < pr * 0.72 + FIRE_R * 0.78;
+  }
+  return { W: W, H: H, GAME_TIME: GAME_TIME, MAX_HEARTS: MAX_HEARTS,
+    HUD_H: HUD_H, PICKUP_POINTS: PICKUP_POINTS, GOLD_EVERY: GOLD_EVERY,
+    FLAWLESS_BONUS: FLAWLESS_BONUS, PLAYER_SPEED: PLAYER_SPEED,
+    START_R: START_R, MAX_R: MAX_R, GROW_PER: GROW_PER,
+    PICKUP_R: PICKUP_R, FIRE_R: FIRE_R, KINDS: KINDS,
+    clamp: clamp, computeWorld: computeWorld, makeState: makeState,
+    comboForChain: comboForChain, isGoldenSpawn: isGoldenSpawn,
+    kindForSpawn: kindForSpawn, scorePoints: scorePoints,
+    flawlessBonus: flawlessBonus, timeLeftAt: timeLeftAt,
+    spawnIntervalAt: spawnIntervalAt, pickupLifeAt: pickupLifeAt,
+    maxPickupsAt: maxPickupsAt, fireCountAt: fireCountAt,
+    radiusAfter: radiusAfter, radiusAfterFire: radiusAfterFire,
+    clampPlayer: clampPlayer, dist: dist, stepToward: stepToward,
+    touchesPickup: touchesPickup, touchesFire: touchesFire };
+})();
+if (typeof window !== "undefined") window.SnowmanLogic = SnowmanLogic;
+//LOGIC-END
+
+(function () {
+  var L = SnowmanLogic;
+  var canvas = document.getElementById("c");
+  var ctx = canvas.getContext("2d");
+  var VW = 480, VH = 720, scale = 1, offX = 0, offY = 0;
+  var WW = 480, WH = 720;
+  var AUTO = /[?&]auto=1/.test(location.search);
+
+  function resize() {
+    var dpr = Math.min(window.devicePixelRatio || 1, 3);
+    VW = window.innerWidth; VH = window.innerHeight;
+    canvas.width = Math.round(VW * dpr);
+    canvas.height = Math.round(VH * dpr);
+    canvas.style.width = VW + "px";
+    canvas.style.height = VH + "px";
+    var world = L.computeWorld(VW);
+    WW = world.w; WH = world.h;
+    scale = Math.min(VW / WW, VH / WH);
+    offX = (VW - WW * scale) / 2;
+    offY = (VH - WH * scale) / 2;
+    canvas._dpr = dpr;
+  }
+  window.addEventListener("resize", resize);
+  window.addEventListener("orientationchange", resize);
+  resize();
+
+  // ---- audio ----
+  var AC = null, muted = false;
+  function audio() {
+    if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
+    if (AC && AC.state === "suspended") AC.resume();
+    return AC;
+  }
+  function tone(freq, dur, type, vol, slide) {
+    if (muted) return;
+    var ac = audio(); if (!ac) return;
+    var o = ac.createOscillator(), g = ac.createGain();
+    o.type = type || "sine"; o.frequency.value = freq;
+    if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(30, slide), ac.currentTime + dur);
+    g.gain.setValueAtTime(vol || 0.12, ac.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + dur);
+    o.connect(g); g.connect(ac.destination);
+    o.start(); o.stop(ac.currentTime + dur);
+  }
+  function buzz(ms) { if (navigator.vibrate) { try { navigator.vibrate(ms); } catch (e) {} } }
+
+  // ---- state ----
+  var S = L.makeState();
+  try { S.best = parseInt(localStorage.getItem("neon_snowman_best") || "0", 10) || 0; } catch (e) {}
+  var player = { x: 240, y: 600, tx: 240, ty: 600, r: L.START_R, roll: 0, speed: 0, invuln: 0, face: 1 };
+  var pickups = [], fires = [], particles = [], floaters = [], sparkles = [], trail = [];
+  var spawnCount = 0, spawnTimer = 0, elapsed = 0, overAt = 0;
+  var keys = {};
+  var ORNAMENT_COLS = ["#ff5d8f", "#b18cff", "#2ee6a8", "#ff8c42", "#6cf0ff"];
+  for (var i = 0; i < 90; i++) sparkles.push({ x: Math.random(), y: Math.random(), s: 1 + Math.random() * 2.4, ph: Math.random() * 6.28, fall: 14 + Math.random() * 30 });
+
+  function reset() {
+    var best = S.best;
+    S = L.makeState(); S.best = best; S.screen = "playing";
+    player.x = WW / 2; player.y = 600; player.tx = player.x; player.ty = player.y;
+    player.r = L.START_R; player.invuln = 0; player.roll = 0;
+    pickups = []; fires = []; particles = []; floaters = []; trail = [];
+    spawnCount = 0; spawnTimer = 0.1; elapsed = 0;
+    var n = L.fireCountAt(WW);
+    var spots = [[0.2, 300], [0.8, 430], [0.5, 215], [0.82, 220]];
+    for (var i = 0; i < n; i++) {
+      spawnFireAt(Math.round(WW * spots[i][0]) + Math.round((Math.random() - 0.5) * 40),
+        spots[i][1] + Math.round((Math.random() - 0.5) * 40));
+    }
+  }
+  function spawnPickupAt(x, y, kind) {
+    var p = { x: x, y: y, kind: kind || "snowpile",
+      col: ORNAMENT_COLS[spawnCount % ORNAMENT_COLS.length],
+      age: 0, life: L.pickupLifeAt(elapsed), pop: 0, wob: Math.random() * 6.28 };
+    pickups.push(p);
+    return p;
+  }
+  function spawnPickup() {
+    spawnCount++;
+    var kind = L.kindForSpawn(spawnCount);
+    for (var tries = 0; tries < 24; tries++) {
+      var x = 60 + Math.random() * (WW - 120);
+      var y = L.HUD_H + 80 + Math.random() * (WH - L.HUD_H - 160);
+      var ok = L.dist(x, y, player.x, player.y) > 95;
+      for (var k = 0; k < fires.length && ok; k++) {
+        if (L.dist(x, y, fires[k].x, fires[k].y) < 105) ok = false;
+      }
+      for (k = 0; k < pickups.length && ok; k++) {
+        if (L.dist(x, y, pickups[k].x, pickups[k].y) < 78) ok = false;
+      }
+      if (ok) { spawnPickupAt(Math.round(x), Math.round(y), kind); return; }
+    }
+  }
+  function spawnFireAt(x, y) {
+    var f = { x: x, y: y, ph: Math.random() * 6.28 };
+    fires.push(f);
+    return f;
+  }
+  function burst(x, y, color, n, spd) {
+    for (var i = 0; i < n; i++) {
+      var a = Math.random() * 6.283, v = (0.3 + Math.random() * 0.7) * (spd || 220);
+      particles.push({ x: x, y: y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 60,
+        life: 0.55 + Math.random() * 0.4, age: 0, color: color, r: 2 + Math.random() * 3.5 });
+    }
+  }
+  function floater(x, y, text, color, big) {
+    floaters.push({ x: x, y: y, text: text, color: color, age: 0, big: !!big });
+  }
+  function collectPickup(p) {
+    var golden = p.kind === "golden";
+    var pts = L.scorePoints(L.PICKUP_POINTS, S.combo, golden);
+    S.score += pts;
+    S.collected++;
+    if (golden) S.goldenCollected++;
+    S.chain++;
+    player.r = L.radiusAfter(player.r, golden);
+    var newCombo = L.comboForChain(S.chain);
+    if (newCombo > S.combo) { S.combo = newCombo; floater(player.x, player.y - player.r - 58, "COMBO x" + S.combo + "!", "#ffd94d", true); }
+    floater(p.x, p.y - 44, "+" + pts, golden ? "#ffd94d" : "#bffcff", golden);
+    burst(p.x, p.y, golden ? "#ffd94d" : "#ffffff", golden ? 38 : 22, 270);
+    burst(p.x, p.y, "#6cf0ff", 10, 180);
+    tone(golden ? 920 : 560 + S.combo * 55, 0.16, "triangle", 0.12, golden ? 1400 : 860);
+    buzz(golden ? 35 : 12);
+  }
+  function hitFire(f) {
+    S.hits++;
+    S.hearts--;
+    S.chain = 0; S.combo = 1;
+    player.r = L.radiusAfterFire(player.r);
+    player.invuln = 1.8;
+    floater(player.x, player.y - player.r - 52, "MELTED! -1 ♥", "#ff8c42", true);
+    burst(player.x, player.y, "#ff8c42", 30, 260);
+    burst(player.x, player.y, "#ffffff", 18, 200);
+    tone(240, 0.38, "sawtooth", 0.1, 65);
+    buzz(90);
+    if (S.hearts <= 0) endGame();
+  }
+  function endGame() {
+    if (S.screen !== "playing") return;
+    var bonus = L.flawlessBonus(S.hits, S.collected);
+    S.flawless = bonus > 0;
+    S.score += bonus;
+    S.screen = "over";
+    overAt = performance.now();
+    if (S.score > S.best) {
+      S.best = S.score;
+      try { localStorage.setItem("neon_snowman_best", String(S.best)); } catch (e) {}
+    }
+    tone(660, 0.25, "triangle", 0.12); setTimeout(function () { tone(880, 0.3, "triangle", 0.12); }, 160);
+  }
+
+  // ---- input ----
+  function toWorld(cx, cy) {
+    return { x: (cx - offX) / scale, y: (cy - offY) / scale };
+  }
+  var dragging = false;
+  function pointerDown(cx, cy) {
+    audio();
+    if (S.screen === "title") { reset(); return; }
+    if (S.screen === "over") {
+      if (performance.now() - overAt > 700) reset();
+      return;
+    }
+    dragging = true;
+    var w = toWorld(cx, cy);
+    var c = L.clampPlayer(w.x, w.y, WW);
+    player.tx = c.x; player.ty = c.y;
+  }
+  function pointerMove(cx, cy) {
+    if (!dragging || S.screen !== "playing") return;
+    var w = toWorld(cx, cy);
+    var c = L.clampPlayer(w.x, w.y, WW);
+    player.tx = c.x; player.ty = c.y;
+  }
+  canvas.addEventListener("pointerdown", function (e) { pointerDown(e.clientX, e.clientY); });
+  canvas.addEventListener("pointermove", function (e) { pointerMove(e.clientX, e.clientY); });
+  window.addEventListener("pointerup", function () { dragging = false; });
+  window.addEventListener("keydown", function (e) {
+    keys[e.key.toLowerCase()] = true;
+    if (e.key.toLowerCase() === "m") muted = !muted;
+    if ((e.key === " " || e.key === "Enter") && S.screen !== "playing") pointerDown(VW / 2, VH / 2);
+    if (["arrowup", "arrowdown", "arrowleft", "arrowright", " "].indexOf(e.key.toLowerCase()) >= 0) e.preventDefault();
+  });
+  window.addEventListener("keyup", function (e) { keys[e.key.toLowerCase()] = false; });
+
+  // ---- update ----
+  function update(dt) {
+    for (var i = particles.length - 1; i >= 0; i--) {
+      var p = particles[i]; p.age += dt;
+      p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 420 * dt;
+      if (p.age >= p.life) particles.splice(i, 1);
+    }
+    for (i = floaters.length - 1; i >= 0; i--) {
+      floaters[i].age += dt; floaters[i].y -= 46 * dt;
+      if (floaters[i].age > 1.05) floaters.splice(i, 1);
+    }
+    for (i = trail.length - 1; i >= 0; i--) {
+      trail[i].age += dt;
+      if (trail[i].age > 0.9) trail.splice(i, 1);
+    }
+    if (S.screen !== "playing") return;
+    elapsed += dt;
+    S.timeLeft = L.timeLeftAt(elapsed);
+    if (S.timeLeft <= 0) { endGame(); return; }
+
+    if (AUTO) {
+      var target = null, bd = 1e9;
+      for (i = 0; i < pickups.length; i++) {
+        var pk = pickups[i];
+        var dd = L.dist(player.x, player.y, pk.x, pk.y)
+          - (pk.kind === "golden" ? 260 : 0)
+          - (1 - pk.age / pk.life < 0.3 ? 130 : 0);
+        if (dd < bd) { bd = dd; target = pk; }
+      }
+      if (target) { player.tx = target.x; player.ty = target.y; }
+      // steer clear of campfires: blend the direction to the target with
+      // a strong repulsion from any nearby fire, then aim along the blend
+      var dirX = target ? target.x - player.x : 0;
+      var dirY = target ? target.y - player.y : 0;
+      var dirLen = Math.sqrt(dirX * dirX + dirY * dirY) || 1;
+      dirX /= dirLen; dirY /= dirLen;
+      var threatened = false;
+      for (i = 0; i < fires.length; i++) {
+        var f = fires[i];
+        var dPlayer = L.dist(player.x, player.y, f.x, f.y);
+        if (dPlayer < 175) {
+          threatened = true;
+          var awayX = (player.x - f.x) / (dPlayer || 1);
+          var awayY = (player.y - f.y) / (dPlayer || 1);
+          var wgt = 2.6 * (1 - dPlayer / 175) + 0.5;
+          dirX += awayX * wgt;
+          dirY += awayY * wgt;
+          // tangential slide around the fire toward the target side
+          var tang = (target && (target.x - f.x) * awayY - (target.y - f.y) * awayX > 0) ? 1 : -1;
+          dirX += -awayY * tang * wgt * 0.55;
+          dirY += awayX * tang * wgt * 0.55;
+        }
+      }
+      if (threatened) {
+        var blendLen = Math.sqrt(dirX * dirX + dirY * dirY) || 1;
+        player.tx = player.x + dirX / blendLen * 230;
+        player.ty = player.y + dirY / blendLen * 230;
+      }
+      var ac = L.clampPlayer(player.tx, player.ty, WW);
+      player.tx = ac.x; player.ty = ac.y;
+    }
+    var kx = (keys["arrowright"] || keys["d"] ? 1 : 0) - (keys["arrowleft"] || keys["a"] ? 1 : 0);
+    var ky = (keys["arrowdown"] || keys["s"] ? 1 : 0) - (keys["arrowup"] || keys["w"] ? 1 : 0);
+    if (kx || ky) {
+      var kc = L.clampPlayer(player.x + kx * 280, player.y + ky * 280, WW);
+      player.tx = kc.x; player.ty = kc.y;
+    }
+
+    if (player.invuln > 0) player.invuln -= dt;
+    var before = { x: player.x, y: player.y };
+    var step = L.stepToward(player.x, player.y, player.tx, player.ty, L.PLAYER_SPEED, dt);
+    player.x = step.x; player.y = step.y;
+    var moved = L.dist(before.x, before.y, player.x, player.y);
+    player.speed = dt > 0 ? moved / dt : 0;
+    if (moved > 0.4) {
+      player.roll += moved / Math.max(10, player.r);
+      if (Math.abs(player.x - before.x) > 0.4) player.face = player.x > before.x ? 1 : -1;
+      trail.push({ x: player.x, y: player.y + player.r * 0.55, r: player.r * 0.8, age: 0 });
+      if (trail.length > 42) trail.splice(0, trail.length - 42);
+    }
+
+    spawnTimer -= dt;
+    if (spawnTimer <= 0) {
+      if (pickups.length < L.maxPickupsAt(WW)) spawnPickup();
+      spawnTimer = L.spawnIntervalAt(elapsed);
+    }
+
+    for (i = pickups.length - 1; i >= 0; i--) {
+      var c = pickups[i];
+      c.age += dt;
+      c.pop = Math.min(1, c.pop + dt * 3.4);
+      if (L.touchesPickup(player.x, player.y, player.r, c)) {
+        pickups.splice(i, 1);
+        collectPickup(c);
+        continue;
+      }
+      if (c.age >= c.life) {
+        pickups.splice(i, 1);
+        S.melted++;
+        S.chain = 0; S.combo = 1;
+        floater(c.x, c.y - 40, "MELTED!", "#9fd8ff", false);
+        burst(c.x, c.y, "#9fd8ff", 12, 140);
+        tone(320, 0.2, "sine", 0.07, 170);
+      }
+    }
+    if (player.invuln <= 0) {
+      for (i = 0; i < fires.length; i++) {
+        if (L.touchesFire(player.x, player.y, player.r, fires[i])) {
+          hitFire(fires[i]);
+          break;
+        }
+      }
+    }
+  }
+
+  // ---- draw ----
+  function rr(x, y, w, h, r) {
+    r = Math.max(0, Math.min(r, w / 2, h / 2));
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+  function text(str, x, y, size, color, align, weight) {
+    ctx.font = (weight || 800) + " " + size + "px 'Segoe UI',system-ui,sans-serif";
+    ctx.textAlign = align || "center";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = color;
+    ctx.fillText(str, x, y);
+  }
+  function pine(x, y, s, col) {
+    ctx.fillStyle = col;
+    for (var i = 0; i < 3; i++) {
+      var w = s * (1 - i * 0.24), yy = y - i * s * 0.52;
+      ctx.beginPath();
+      ctx.moveTo(x - w / 2, yy); ctx.lineTo(x + w / 2, yy); ctx.lineTo(x, yy - s * 0.85);
+      ctx.closePath(); ctx.fill();
+    }
+    ctx.fillStyle = "rgba(255,255,255,0.75)";
+    ctx.beginPath(); ctx.arc(x, y - s * 1.82, s * 0.11, 0, 6.283); ctx.fill();
+  }
+  function drawScene() {
+    var g = ctx.createLinearGradient(0, 0, 0, WH);
+    g.addColorStop(0, "#13235c"); g.addColorStop(1, "#0a1430");
+    ctx.fillStyle = g; ctx.fillRect(0, 0, WW, WH);
+    // moon
+    ctx.fillStyle = "#f4f8ff";
+    ctx.shadowColor = "#bffcff"; ctx.shadowBlur = 26;
+    ctx.beginPath(); ctx.arc(WW - 58, L.HUD_H + 44, 24, 0, 6.283); ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = "#13235c";
+    ctx.beginPath(); ctx.arc(WW - 46, L.HUD_H + 36, 20, 0, 6.283); ctx.fill();
+    // falling snow
+    for (var i = 0; i < sparkles.length; i++) {
+      var sp = sparkles[i];
+      var sy = ((sp.y * WH + elapsed * sp.fall) % WH);
+      ctx.globalAlpha = 0.35 + 0.3 * Math.sin(elapsed * 2 + sp.ph);
+      ctx.fillStyle = "#ffffff";
+      ctx.beginPath(); ctx.arc(sp.x * WW + Math.sin(elapsed + sp.ph) * 8, sy, sp.s, 0, 6.283); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    // snowy field
+    var fx = 22, fy = L.HUD_H + 16, fw = WW - 44, fh = WH - L.HUD_H - 40;
+    ctx.shadowColor = "rgba(108,240,255,0.4)"; ctx.shadowBlur = 24;
+    var fg = ctx.createLinearGradient(0, fy, 0, fy + fh);
+    fg.addColorStop(0, "#2a4a8f"); fg.addColorStop(0.35, "#d9ecff"); fg.addColorStop(1, "#a9cdf2");
+    ctx.fillStyle = fg;
+    rr(fx, fy, fw, fh, 26); ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = "rgba(191,252,255,0.65)"; ctx.lineWidth = 3;
+    rr(fx + 7, fy + 7, fw - 14, fh - 14, 20); ctx.stroke();
+    // snow drifts
+    ctx.fillStyle = "rgba(255,255,255,0.5)";
+    var drifts = [[0.18, 0.2], [0.82, 0.3], [0.3, 0.72], [0.7, 0.85], [0.55, 0.45]];
+    for (i = 0; i < drifts.length; i++) {
+      ctx.beginPath();
+      ctx.ellipse(fx + fw * drifts[i][0], fy + fh * drifts[i][1], 66, 15, 0, 0, 6.283);
+      ctx.fill();
+    }
+    // pine trees along the top edge of the field
+    for (var px = fx + 34; px < fx + fw - 20; px += 74) {
+      pine(px, fy + 44, 30, "#14532d");
+    }
+    // string lights between the pines
+    var bulbCols = ["#ff5d8f", "#ffd94d", "#6cf0ff", "#8dff9a", "#b18cff"];
+    var bi = 0;
+    for (px = fx + 52; px < fx + fw - 30; px += 37) {
+      ctx.fillStyle = bulbCols[bi % bulbCols.length];
+      ctx.shadowColor = bulbCols[bi % bulbCols.length]; ctx.shadowBlur = 10;
+      ctx.beginPath(); ctx.arc(px, fy + 30 + Math.sin(px / 40) * 5, 4.5, 0, 6.283); ctx.fill();
+      bi++;
+    }
+    ctx.shadowBlur = 0;
+    // snow trail
+    for (i = 0; i < trail.length; i++) {
+      var tr = trail[i];
+      ctx.globalAlpha = 0.28 * (1 - tr.age / 0.9);
+      ctx.fillStyle = "#ffffff";
+      ctx.beginPath(); ctx.ellipse(tr.x, tr.y, tr.r, tr.r * 0.34, 0, 0, 6.283); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    for (i = 0; i < fires.length; i++) drawFire(fires[i]);
+    for (i = 0; i < pickups.length; i++) drawPickup(pickups[i]);
+    drawSnowman();
+    for (i = 0; i < particles.length; i++) {
+      var p = particles[i];
+      ctx.globalAlpha = Math.max(0, 1 - p.age / p.life);
+      ctx.fillStyle = p.color;
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, 6.283); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    for (i = 0; i < floaters.length; i++) {
+      var fl = floaters[i];
+      ctx.globalAlpha = Math.max(0, 1 - fl.age / 1.05);
+      ctx.shadowColor = "rgba(10,20,48,0.8)"; ctx.shadowBlur = 6;
+      text(fl.text, fl.x, fl.y, fl.big ? 30 : 22, fl.color);
+      ctx.shadowBlur = 0;
+    }
+    ctx.globalAlpha = 1;
+  }
+  function drawFire(f) {
+    ctx.save();
+    ctx.translate(f.x, f.y);
+    var flick = 1 + Math.sin(elapsed * 11 + f.ph) * 0.13;
+    // danger ring
+    ctx.strokeStyle = "rgba(255,92,42," + (0.5 + 0.3 * Math.sin(elapsed * 6 + f.ph)) + ")";
+    ctx.lineWidth = 3;
+    ctx.setLineDash([9, 8]);
+    ctx.beginPath(); ctx.arc(0, 4, L.FIRE_R + 10, 0, 6.283); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = "rgba(255,120,40,0.16)";
+    ctx.beginPath(); ctx.arc(0, 4, L.FIRE_R + 10, 0, 6.283); ctx.fill();
+    // glow
+    ctx.shadowColor = "#ff8c42"; ctx.shadowBlur = 34;
+    ctx.fillStyle = "rgba(255,140,50,0.35)";
+    ctx.beginPath(); ctx.arc(0, 0, 34 * flick, 0, 6.283); ctx.fill();
+    ctx.shadowBlur = 0;
+    // logs
+    ctx.strokeStyle = "#7a4a21"; ctx.lineWidth = 11; ctx.lineCap = "round";
+    ctx.beginPath(); ctx.moveTo(-30, 22); ctx.lineTo(28, 10); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(30, 22); ctx.lineTo(-28, 10); ctx.stroke();
+    ctx.strokeStyle = "#96602c"; ctx.lineWidth = 8;
+    ctx.beginPath(); ctx.moveTo(-24, 27); ctx.lineTo(24, 27); ctx.stroke();
+    // flames (outer, mid, core) — created after translate, local coords
+    var layers = [["#ff5c2a", 30, 52], ["#ff9a2e", 21, 40], ["#ffd94d", 12, 27]];
+    for (var i = 0; i < layers.length; i++) {
+      var w = layers[i][1] * flick, h = layers[i][2] * (2 - flick) * 0.62 + layers[i][2] * 0.45;
+      var sway = Math.sin(elapsed * 7 + f.ph + i) * 4;
+      ctx.fillStyle = layers[i][0];
+      ctx.beginPath();
+      ctx.moveTo(-w, 16);
+      ctx.quadraticCurveTo(-w * 0.9, -h * 0.35, sway, -h);
+      ctx.quadraticCurveTo(w * 0.9, -h * 0.35, w, 16);
+      ctx.quadraticCurveTo(0, 26, -w, 16);
+      ctx.closePath(); ctx.fill();
+    }
+    // rising embers
+    ctx.fillStyle = "#ffd94d";
+    for (i = 0; i < 4; i++) {
+      var ph = (elapsed * 0.8 + i / 4 + f.ph) % 1;
+      ctx.globalAlpha = 0.9 * (1 - ph);
+      ctx.beginPath();
+      ctx.arc(Math.sin((elapsed + i) * 4 + f.ph) * 13, -34 - ph * 42, 3 - ph * 1.4, 0, 6.283);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    ctx.restore();
+  }
+  function drawPickup(p) {
+    var remain = 1 - p.age / p.life;
+    var urgent = remain < 0.28;
+    var s = (0.4 + 0.6 * p.pop) * (urgent ? 0.82 + 0.18 * remain / 0.28 : 1);
+    ctx.save();
+    ctx.translate(p.x, p.y + Math.sin(elapsed * 2.6 + p.wob) * 3);
+    ctx.scale(s, s);
+    // glow ring
+    var glowCol = p.kind === "golden" ? "#ffd94d" : "#6cf0ff";
+    ctx.strokeStyle = glowCol; ctx.lineWidth = 3;
+    ctx.globalAlpha = 0.55 + 0.35 * Math.sin(elapsed * 5 + p.wob);
+    ctx.beginPath(); ctx.arc(0, 0, 31, 0, 6.283); ctx.stroke();
+    ctx.globalAlpha = 1;
+    ctx.shadowColor = glowCol; ctx.shadowBlur = p.kind === "golden" ? 26 : 14;
+    if (p.kind === "snowpile") {
+      ctx.fillStyle = "#ffffff";
+      ctx.beginPath(); ctx.ellipse(0, 10, 28, 17, 0, 0, 6.283); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(-8, -2, 18, 14, 0, 0, 6.283); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(11, 0, 14, 11, 0, 0, 6.283); ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = "#bfe3ff";
+      ctx.beginPath(); ctx.ellipse(0, 14, 20, 7, 0, 0, 6.283); ctx.fill();
+      text("❄", 0, -8, 20, "#2f9df4");
+    } else if (p.kind === "carrot") {
+      ctx.save();
+      ctx.rotate(0.6);
+      ctx.fillStyle = "#ff8c42";
+      ctx.beginPath();
+      ctx.moveTo(-9, -16); ctx.lineTo(9, -16); ctx.lineTo(0, 30);
+      ctx.closePath(); ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.strokeStyle = "#d9641e"; ctx.lineWidth = 3; ctx.lineCap = "round";
+      ctx.beginPath(); ctx.moveTo(-6, -4); ctx.lineTo(5, -4); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(-4, 8); ctx.lineTo(4, 8); ctx.stroke();
+      ctx.strokeStyle = "#2ee6a8"; ctx.lineWidth = 5;
+      ctx.beginPath(); ctx.moveTo(0, -16); ctx.lineTo(-9, -30); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(0, -16); ctx.lineTo(1, -33); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(0, -16); ctx.lineTo(10, -29); ctx.stroke();
+      ctx.restore();
+    } else if (p.kind === "scarf") {
+      ctx.strokeStyle = "#ff5d8f"; ctx.lineWidth = 13; ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.moveTo(-24, -10);
+      ctx.quadraticCurveTo(-6, 8, 8, -6);
+      ctx.quadraticCurveTo(20, -18, 24, 2);
+      ctx.stroke();
+      ctx.strokeStyle = "#e83e77"; ctx.lineWidth = 13;
+      ctx.beginPath(); ctx.moveTo(14, 2); ctx.lineTo(18, 26); ctx.stroke();
+      ctx.shadowBlur = 0;
+      ctx.strokeStyle = "#ffd94d"; ctx.lineWidth = 4;
+      ctx.beginPath(); ctx.moveTo(-18, -13); ctx.lineTo(-13, -2); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(0, -4); ctx.lineTo(5, 5); ctx.stroke();
+      ctx.strokeStyle = "#ffd94d"; ctx.lineWidth = 3;
+      for (var i = -1; i <= 1; i++) {
+        ctx.beginPath(); ctx.moveTo(18 + i * 5, 26); ctx.lineTo(18 + i * 5, 34); ctx.stroke();
+      }
+    } else if (p.kind === "coal") {
+      ctx.fillStyle = "#23232c";
+      var dots = [[-13, -10], [12, -12], [0, 6], [-15, 14], [15, 13]];
+      for (var j = 0; j < dots.length; j++) {
+        ctx.beginPath(); ctx.arc(dots[j][0], dots[j][1], 9, 0, 6.283); ctx.fill();
+      }
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = "rgba(255,255,255,0.55)";
+      for (j = 0; j < dots.length; j++) {
+        ctx.beginPath(); ctx.arc(dots[j][0] - 3, dots[j][1] - 3, 2.6, 0, 6.283); ctx.fill();
+      }
+    } else if (p.kind === "ornament") {
+      ctx.fillStyle = p.col;
+      ctx.beginPath(); ctx.arc(0, 4, 21, 0, 6.283); ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = "#ffd94d";
+      ctx.fillRect(-6, -24, 12, 9);
+      ctx.strokeStyle = "#ffd94d"; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.arc(0, -28, 6, 0, 6.283); ctx.stroke();
+      ctx.fillStyle = "rgba(255,255,255,0.75)";
+      ctx.beginPath(); ctx.ellipse(-7, -4, 6, 9, -0.5, 0, 6.283); ctx.fill();
+      text("★", 5, 12, 16, "#ffffff");
+    } else { // golden snowflake
+      ctx.strokeStyle = "#ffd94d"; ctx.lineWidth = 6; ctx.lineCap = "round";
+      for (var a = 0; a < 6; a++) {
+        var ang = a / 6 * 6.283 + elapsed * 0.8;
+        var ex = Math.cos(ang) * 26, ey = Math.sin(ang) * 26;
+        ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(ex, ey); ctx.stroke();
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.moveTo(Math.cos(ang) * 16, Math.sin(ang) * 16);
+        ctx.lineTo(Math.cos(ang - 0.7) * 23, Math.sin(ang - 0.7) * 23);
+        ctx.moveTo(Math.cos(ang) * 16, Math.sin(ang) * 16);
+        ctx.lineTo(Math.cos(ang + 0.7) * 23, Math.sin(ang + 0.7) * 23);
+        ctx.stroke();
+        ctx.lineWidth = 6;
+      }
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = "#fff3c4";
+      ctx.beginPath(); ctx.arc(0, 0, 7, 0, 6.283); ctx.fill();
+      text("★", 0, -42, 22, "#ffd94d");
+    }
+    ctx.shadowBlur = 0;
+    // melt bar
+    ctx.fillStyle = "rgba(10,20,48,0.45)";
+    rr(-26, 38, 52, 7, 3.5); ctx.fill();
+    ctx.fillStyle = urgent ? "#ff5d7a" : "#2f9df4";
+    if (remain > 0) { rr(-26, 38, 52 * remain, 7, 3.5); ctx.fill(); }
+    ctx.restore();
+  }
+  function drawSnowman() {
+    var r = player.r;
+    var headR = r * 0.62;
+    if (player.invuln > 0 && Math.floor(elapsed * 14) % 2 === 0) ctx.globalAlpha = 0.55;
+    ctx.save();
+    ctx.translate(player.x, player.y);
+    // shadow
+    ctx.fillStyle = "rgba(20,40,90,0.35)";
+    ctx.beginPath(); ctx.ellipse(3, r * 0.92, r * 1.02, r * 0.3, 0, 0, 6.283); ctx.fill();
+    // body ball (gradient created after translate, local coords)
+    ctx.shadowColor = "#bffcff"; ctx.shadowBlur = 20;
+    var g = ctx.createRadialGradient(-r * 0.35, -r * 0.4, r * 0.2, 0, 0, r * 1.15);
+    g.addColorStop(0, "#ffffff"); g.addColorStop(0.7, "#e6f4ff"); g.addColorStop(1, "#a9cdf2");
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(0, 0, r, 0, 6.283); ctx.fill();
+    ctx.shadowBlur = 0;
+    // rolling snow speckles on the body
+    ctx.fillStyle = "rgba(120,180,240,0.5)";
+    for (var i = 0; i < 5; i++) {
+      var a = player.roll + i * 1.256;
+      var sx = Math.cos(a) * r * 0.62, sy = Math.sin(a) * r * 0.55 + r * 0.18;
+      ctx.beginPath(); ctx.arc(sx, sy, Math.max(2, r * 0.09), 0, 6.283); ctx.fill();
+    }
+    // coal buttons
+    ctx.fillStyle = "#23232c";
+    for (i = 0; i < 3; i++) {
+      ctx.beginPath(); ctx.arc(0, -r * 0.28 + i * r * 0.34, Math.max(2.5, r * 0.1), 0, 6.283); ctx.fill();
+    }
+    // stick arms
+    ctx.strokeStyle = "#7a4a21"; ctx.lineWidth = Math.max(3, r * 0.11); ctx.lineCap = "round";
+    var wave = Math.sin(elapsed * 5) * 0.12;
+    ctx.beginPath(); ctx.moveTo(-r * 0.85, -r * 0.3); ctx.lineTo(-r * 1.5, -r * (0.75 + wave)); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(-r * 1.5, -r * (0.75 + wave)); ctx.lineTo(-r * 1.68, -r * (0.55 + wave)); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(r * 0.85, -r * 0.3); ctx.lineTo(r * 1.5, -r * (0.75 - wave)); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(r * 1.5, -r * (0.75 - wave)); ctx.lineTo(r * 1.68, -r * (0.55 - wave)); ctx.stroke();
+    // head ball
+    var hy = -r - headR * 0.72;
+    var hg = ctx.createRadialGradient(-headR * 0.35, hy - headR * 0.4, headR * 0.2, 0, hy, headR * 1.15);
+    hg.addColorStop(0, "#ffffff"); hg.addColorStop(0.7, "#e6f4ff"); hg.addColorStop(1, "#a9cdf2");
+    ctx.fillStyle = hg;
+    ctx.beginPath(); ctx.arc(0, hy, headR, 0, 6.283); ctx.fill();
+    // scarf between head and body
+    ctx.fillStyle = "#ff5d8f";
+    ctx.beginPath(); ctx.ellipse(0, -r * 0.92, headR * 1.05, headR * 0.34, 0, 0, 6.283); ctx.fill();
+    ctx.fillStyle = "#e83e77";
+    rr(headR * 0.45, -r * 0.92, headR * 0.42, r * 0.72, 5); ctx.fill();
+    ctx.fillStyle = "#ffd94d";
+    ctx.fillRect(headR * 0.45, -r * 0.55, headR * 0.42, 5);
+    // face: coal eyes, carrot nose pointing the way we roll, smile
+    ctx.fillStyle = "#23232c";
+    ctx.beginPath(); ctx.arc(-headR * 0.34, hy - headR * 0.18, Math.max(2.2, headR * 0.11), 0, 6.283); ctx.fill();
+    ctx.beginPath(); ctx.arc(headR * 0.34, hy - headR * 0.18, Math.max(2.2, headR * 0.11), 0, 6.283); ctx.fill();
+    ctx.fillStyle = "#ff8c42";
+    ctx.beginPath();
+    ctx.moveTo(0, hy + headR * 0.02);
+    ctx.lineTo(player.face * headR * 1.25, hy + headR * 0.22);
+    ctx.lineTo(0, hy + headR * 0.34);
+    ctx.closePath(); ctx.fill();
+    ctx.strokeStyle = "#23232c"; ctx.lineWidth = Math.max(2, headR * 0.07);
+    ctx.beginPath(); ctx.arc(0, hy + headR * 0.28, headR * 0.42, 0.35, Math.PI - 0.35); ctx.stroke();
+    // rosy cheeks
+    ctx.fillStyle = "rgba(255,93,143,0.5)";
+    ctx.beginPath(); ctx.arc(-headR * 0.62, hy + headR * 0.22, headR * 0.18, 0, 6.283); ctx.fill();
+    ctx.beginPath(); ctx.arc(headR * 0.62, hy + headR * 0.22, headR * 0.18, 0, 6.283); ctx.fill();
+    ctx.restore();
+    ctx.globalAlpha = 1;
+  }
+  function drawHUD() {
+    ctx.fillStyle = "rgba(8,18,44,0.92)";
+    ctx.fillRect(0, 0, WW, L.HUD_H);
+    text("SCORE", 66, 20, 13, "#9fd8ff");
+    text(String(S.score), 66, 48, 30, "#ffffff");
+    text("TIME", WW / 2, 20, 13, "#9fd8ff");
+    text(String(Math.ceil(S.timeLeft)), WW / 2, 48, 32, S.timeLeft <= 10 ? "#ff5d7a" : "#6cf0ff");
+    var hearts = "";
+    for (var i = 0; i < L.MAX_HEARTS; i++) hearts += i < S.hearts ? "♥" : "♡";
+    text(hearts, WW - 70, 30, 26, "#ff5d7a");
+    text("COMBO x" + S.combo, WW - 70, 58, 16, S.combo >= 4 ? "#ffd94d" : "#b18cff");
+    ctx.fillStyle = "rgba(255,255,255,0.14)";
+    ctx.fillRect(0, L.HUD_H - 5, WW, 5);
+    ctx.fillStyle = S.timeLeft <= 10 ? "#ff5d7a" : "#6cf0ff";
+    ctx.fillRect(0, L.HUD_H - 5, WW * (S.timeLeft / L.GAME_TIME), 5);
+  }
+  function drawTitle() {
+    drawScene();
+    ctx.fillStyle = "rgba(8,18,44,0.55)";
+    ctx.fillRect(0, L.HUD_H, WW, WH - L.HUD_H);
+    text("⛄ NEON ⛄", WW / 2, 196, 30, "#9fd8ff");
+    text("SNOWMAN", WW / 2, 254, 56, "#ffffff");
+    text("Day 91 · 60 seconds of snowball rolling!", WW / 2, 304, 18, "#d9ecff", "center", 600);
+    text("Roll over snow + parts: 100 x combo, grow bigger", WW / 2, 362, 16, "#e8ecff", "center", 600);
+    text("Chain 4 pickups = combo x5 · golden flakes 5x", WW / 2, 394, 16, "#ffd94d", "center", 600);
+    text("Pickups melt if ignored — never touch a campfire!", WW / 2, 426, 16, "#ff9a5c", "center", 600);
+    var pulse = 1 + Math.sin(elapsed * 4) * 0.04;
+    ctx.save(); ctx.translate(WW / 2, 520); ctx.scale(pulse, pulse);
+    ctx.fillStyle = "#2f9df4"; rr(-128, -34, 256, 68, 34); ctx.fill();
+    text("▶  START ROLLING", 0, 2, 23, "#ffffff");
+    ctx.restore();
+    if (S.best > 0) text("Best: " + S.best, WW / 2, 596, 18, "#9fd8ff", "center", 600);
+  }
+  function drawOver() {
+    drawScene();
+    ctx.fillStyle = "rgba(8,18,44,0.62)";
+    ctx.fillRect(0, L.HUD_H, WW, WH - L.HUD_H);
+    text(S.hearts <= 0 ? "FULLY MELTED!" : "SNOWMAN BUILT!", WW / 2, 218, 42, "#ffffff");
+    text("Score " + S.score, WW / 2, 282, 40, "#6cf0ff");
+    text("Parts collected: " + S.collected + "  (★ " + S.goldenCollected + " golden)", WW / 2, 338, 20, "#e8ecff", "center", 600);
+    text("Melted pickups: " + S.melted + "   Campfire hits: " + S.hits, WW / 2, 370, 18, "#d9ecff", "center", 600);
+    if (S.flawless) text("FLAWLESS +500 — never even singed!", WW / 2, 408, 20, "#ffd94d");
+    text("Best: " + S.best, WW / 2, 448, 19, "#9fd8ff", "center", 600);
+    ctx.fillStyle = "#2f9df4"; rr(WW / 2 - 128, 496, 256, 68, 34); ctx.fill();
+    text("↻  ROLL AGAIN", WW / 2, 531, 24, "#ffffff");
+  }
+  function draw() {
+    var dpr = canvas._dpr || 1;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = "#0a1430";
+    ctx.fillRect(0, 0, VW, VH);
+    ctx.translate(offX, offY);
+    ctx.scale(scale, scale);
+    if (S.screen === "title") drawTitle();
+    else if (S.screen === "over") drawOver();
+    else drawScene();
+    drawHUD();
+  }
+
+  var last = performance.now();
+  function frame(now) {
+    var dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
+    last = now;
+    if (S.screen !== "playing") elapsed += dt;
+    update(dt);
+    draw();
+    requestAnimationFrame(frame);
+  }
+  // seed a pretty title scene
+  player.x = WW / 2; player.y = 600; player.tx = player.x; player.ty = player.y;
+  player.r = 42;
+  spawnCount = 1; spawnPickupAt(Math.round(WW * 0.2), 250, "carrot");
+  spawnCount = 2; spawnPickupAt(Math.round(WW * 0.8), 250, "golden");
+  spawnCount = 3; spawnPickupAt(Math.round(WW * 0.2), 470, "ornament");
+  spawnCount = 4; spawnPickupAt(Math.round(WW * 0.8), 470, "scarf");
+  spawnCount = 5; spawnPickupAt(Math.round(WW * 0.5), 360, "snowpile");
+  spawnFireAt(Math.round(WW * 0.5), 215);
+  spawnCount = 0;
+  if (AUTO) reset();
+  requestAnimationFrame(frame);
+
+  window.__game = {
+    state: function () {
+      var o = {}; for (var k in S) o[k] = S[k];
+      o.elapsed = elapsed;
+      o.player = { x: player.x, y: player.y, r: player.r, speed: player.speed, invuln: player.invuln };
+      o.pickupCount = pickups.length;
+      o.fireCount = fires.length;
+      o.world = { w: WW, h: WH };
+      return o;
+    },
+    player: player,
+    pickups: function () { return pickups; },
+    fires: function () { return fires; },
+    start: reset,
+    spawnPickupAt: spawnPickupAt,
+    spawnFireAt: spawnFireAt,
+    clearAll: function () { pickups = []; fires = []; spawnTimer = 999; },
+    setChain: function (n) { S.chain = n; S.combo = L.comboForChain(n); },
+    placePlayer: function (x, y) { player.x = x; player.y = y; player.tx = x; player.ty = y; player.invuln = 0; },
+    setRadius: function (r) { player.r = r; },
+    setPickupAge: function (i, age) { if (pickups[i]) pickups[i].age = age; },
+    setTimeLeft: function (t) { elapsed = L.GAME_TIME - t; S.timeLeft = t; },
+    world: function () { return { w: WW, h: WH }; },
+    setTarget: function (x, y) { var c = L.clampPlayer(x, y, WW); player.tx = c.x; player.ty = c.y; },
+    setElapsed: function (t) { elapsed = t; S.timeLeft = L.timeLeftAt(t); }
+  };
+})();
+</script>
+</body>
+</html>
