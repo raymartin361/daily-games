@@ -1,0 +1,873 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Neon Cocoa — Day 92</title>
+<meta name="description" content="Neon Cocoa — 60 seconds of hot-cocoa pouring! Drag the kettle and hold to pour into mugs riding the conveyor for 100 x combo. Golden mugs pay 5x, steam gusts bend your stream — and never fill a cracked mug!">
+<script data-goatcounter="https://raymartin.goatcounter.com/count" async src="//gc.zgo.at/count.js"></script>
+<style>
+html,body{overflow:hidden;position:fixed;width:100%;overscroll-behavior:none}
+html,body{height:100%;margin:0;padding:0;background:#160b24;touch-action:none;-webkit-user-select:none;user-select:none;font-family:'Segoe UI',system-ui,sans-serif}
+#c{position:fixed;inset:0;display:block;touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+/* Neon Cocoa — Day 92. A 60-second hot-cocoa pouring game.
+   DRAG (arrows/A,D too) to slide the kettle along its rail and HOLD
+   (pointer down / space) to pour. Mugs ride the conveyor left to right;
+   fill one to the brim to serve it for 100 x combo. Chain 4 serves
+   raises the combo x1->x5. Every 6th mug is GOLDEN (5x). Mugs that
+   ride off unfilled reset the combo (no heart loss). CRACKED mugs
+   shatter if filled: -1 heart (3), combo reset — let them ride off.
+   Steam GUSTS periodically bend the stream sideways. Flawless +500.
+   M mutes. */
+if (typeof document !== "undefined") {
+  document.addEventListener("touchmove", function (e) { e.preventDefault(); }, { passive: false });
+}
+
+//LOGIC-START
+var CocoaLogic = (function () {
+  var W = 480, H = 720;
+  var GAME_TIME = 60, MAX_HEARTS = 3;
+  var HUD_H = 76;
+  var MUG_POINTS = 100;
+  var GOLD_EVERY = 6;
+  var FLAWLESS_BONUS = 500;
+  var KETTLE_SPEED = 980;
+  var KEY_SPEED = 560;
+  var FILL_RATE = 72;          // fill units per second of pouring
+  var MUG_W = 74, MUG_H = 78;
+  var MUG_Y = 548;             // mug top edge
+  var BELT_Y = 632;            // conveyor top surface
+  var SPOUT_Y = 218;           // where the stream leaves the kettle
+  var GUST_OFFSET = 74;        // px the stream bends during a gust
+  var COLORS = ["#ff5d8f", "#2ee6a8", "#6cf0ff", "#b18cff", "#ff8c42"];
+
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  function computeWorld(vw) {
+    var w = Math.round(vw * 0.92);
+    if (w < 480) w = 480;
+    if (w > 1120) w = 1120;
+    return { w: w, h: 720 };
+  }
+  function makeState() {
+    return { screen: "title", score: 0, best: 0, combo: 1, chain: 0,
+      served: 0, goldenServed: 0, missed: 0, shattered: 0, hits: 0,
+      hearts: MAX_HEARTS, timeLeft: GAME_TIME, flawless: false };
+  }
+  function comboForChain(chain) {
+    var c = 1 + Math.floor(chain / 4);
+    return c > 5 ? 5 : c;
+  }
+  function isGoldenSpawn(n) { return n > 0 && n % GOLD_EVERY === 0; }
+  function isCrackedSpawn(n) { return n > 0 && !isGoldenSpawn(n) && n % 5 === 3; }
+  function kindForSpawn(n) {
+    if (isGoldenSpawn(n)) return "golden";
+    if (isCrackedSpawn(n)) return "cracked";
+    return "normal";
+  }
+  function scorePoints(base, combo, golden) {
+    return base * combo * (golden ? 5 : 1);
+  }
+  function flawlessBonus(hits, served) {
+    return (hits === 0 && served > 0) ? FLAWLESS_BONUS : 0;
+  }
+  function timeLeftAt(elapsed) { return Math.max(0, GAME_TIME - elapsed); }
+  function beltSpeedAt(t) { return 62 + 40 * (clamp(t, 0, GAME_TIME) / GAME_TIME); }
+  function spawnIntervalAt(t, ww) {
+    var base = 2.35 - 0.55 * (clamp(t, 0, GAME_TIME) / GAME_TIME);
+    return ww > 680 ? base * 0.78 : base;
+  }
+  function clampKettle(x, ww) { return clamp(x, 52, ww - 52); }
+  function fillAfter(fill, dt) { return Math.min(100, fill + FILL_RATE * dt); }
+  function isFull(fill) { return fill >= 100; }
+  function gustOffset(dir, active) { return active ? dir * GUST_OFFSET : 0; }
+  function streamXAt(kettleX, dir, active) { return kettleX + gustOffset(dir, active); }
+  function streamHitsMug(streamX, mugX) {
+    return Math.abs(streamX - mugX) <= MUG_W / 2 - 5;
+  }
+  function mugExited(mugX, ww) { return mugX - MUG_W / 2 > ww + 6; }
+  function stepToward(x, tx, speed, dt) {
+    var d = tx - x, step = speed * dt;
+    if (Math.abs(d) <= step) return tx;
+    return x + (d > 0 ? step : -step);
+  }
+  return { W: W, H: H, GAME_TIME: GAME_TIME, MAX_HEARTS: MAX_HEARTS,
+    HUD_H: HUD_H, MUG_POINTS: MUG_POINTS, GOLD_EVERY: GOLD_EVERY,
+    FLAWLESS_BONUS: FLAWLESS_BONUS, KETTLE_SPEED: KETTLE_SPEED,
+    KEY_SPEED: KEY_SPEED, FILL_RATE: FILL_RATE, MUG_W: MUG_W, MUG_H: MUG_H,
+    MUG_Y: MUG_Y, BELT_Y: BELT_Y, SPOUT_Y: SPOUT_Y,
+    GUST_OFFSET: GUST_OFFSET, COLORS: COLORS,
+    clamp: clamp, computeWorld: computeWorld, makeState: makeState,
+    comboForChain: comboForChain, isGoldenSpawn: isGoldenSpawn,
+    isCrackedSpawn: isCrackedSpawn, kindForSpawn: kindForSpawn,
+    scorePoints: scorePoints, flawlessBonus: flawlessBonus,
+    timeLeftAt: timeLeftAt, beltSpeedAt: beltSpeedAt,
+    spawnIntervalAt: spawnIntervalAt, clampKettle: clampKettle,
+    fillAfter: fillAfter, isFull: isFull, gustOffset: gustOffset,
+    streamXAt: streamXAt, streamHitsMug: streamHitsMug,
+    mugExited: mugExited, stepToward: stepToward };
+})();
+if (typeof window !== "undefined") window.CocoaLogic = CocoaLogic;
+//LOGIC-END
+
+(function () {
+  var L = CocoaLogic;
+  var canvas = document.getElementById("c");
+  var ctx = canvas.getContext("2d");
+  var VW = 480, VH = 720, scale = 1, offX = 0, offY = 0;
+  var WW = 480, WH = 720;
+  var AUTO = /[?&]auto=1/.test(location.search);
+
+  function resize() {
+    var dpr = Math.min(window.devicePixelRatio || 1, 3);
+    VW = window.innerWidth; VH = window.innerHeight;
+    canvas.width = Math.round(VW * dpr);
+    canvas.height = Math.round(VH * dpr);
+    canvas.style.width = VW + "px";
+    canvas.style.height = VH + "px";
+    var world = L.computeWorld(VW);
+    WW = world.w; WH = world.h;
+    scale = Math.min(VW / WW, VH / WH);
+    offX = (VW - WW * scale) / 2;
+    offY = (VH - WH * scale) / 2;
+    canvas._dpr = dpr;
+  }
+  window.addEventListener("resize", resize);
+  window.addEventListener("orientationchange", resize);
+  resize();
+
+  // ---- audio ----
+  var AC = null, muted = false;
+  function audio() {
+    if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
+    if (AC && AC.state === "suspended") AC.resume();
+    return AC;
+  }
+  function tone(freq, dur, type, vol, slide) {
+    if (muted) return;
+    var ac = audio(); if (!ac) return;
+    var o = ac.createOscillator(), g = ac.createGain();
+    o.type = type || "sine"; o.frequency.value = freq;
+    if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(30, slide), ac.currentTime + dur);
+    g.gain.setValueAtTime(vol || 0.12, ac.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + dur);
+    o.connect(g); g.connect(ac.destination);
+    o.start(); o.stop(ac.currentTime + dur);
+  }
+  function buzz(ms) { if (navigator.vibrate) { try { navigator.vibrate(ms); } catch (e) {} } }
+
+  // ---- state ----
+  var S = L.makeState();
+  try { S.best = parseInt(localStorage.getItem("neon_cocoa_best") || "0", 10) || 0; } catch (e) {}
+  var kettle = { x: 240, tx: 240, tilt: 0 };
+  var pouring = false, pourHeld = false;
+  var mugs = [], particles = [], floaters = [], sparkles = [], droplets = [];
+  var spawnCount = 0, spawnTimer = 0, elapsed = 0, overAt = 0, beltOff = 0;
+  var gust = { phase: "calm", dir: 1, timer: 9 };  // calm -> warn -> blow
+  var keys = {};
+  for (var i = 0; i < 70; i++) sparkles.push({ x: Math.random(), y: Math.random(), s: 1 + Math.random() * 2.2, ph: Math.random() * 6.28, fall: 10 + Math.random() * 24 });
+
+  function reset() {
+    var best = S.best;
+    S = L.makeState(); S.best = best; S.screen = "playing";
+    kettle.x = WW / 2; kettle.tx = kettle.x; kettle.tilt = 0;
+    pouring = false; pourHeld = false;
+    mugs = []; particles = []; floaters = []; droplets = [];
+    spawnCount = 0; elapsed = 0; beltOff = 0;
+    gust = { phase: "calm", dir: 1, timer: 9 };
+    // opening line-up already on the belt so the fun starts instantly
+    spawnMugAt(Math.round(WW * 0.30));
+    spawnMugAt(Math.round(WW * 0.58));
+    spawnMugAt(Math.round(WW * 0.86));
+    spawnTimer = L.spawnIntervalAt(0, WW);
+  }
+  function spawnMugAt(x, kind, fill) {
+    spawnCount++;
+    var k = kind || L.kindForSpawn(spawnCount);
+    var m = { x: x, kind: k, fill: fill || 0, pop: 0,
+      col: L.COLORS[spawnCount % L.COLORS.length],
+      wob: Math.random() * 6.28, steam: Math.random() * 6.28 };
+    mugs.push(m);
+    return m;
+  }
+  function spawnMug() { spawnMugAt(-52); }
+  function burst(x, y, color, n, spd) {
+    for (var i = 0; i < n; i++) {
+      var a = Math.random() * 6.283, v = (0.3 + Math.random() * 0.7) * (spd || 220);
+      particles.push({ x: x, y: y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 70,
+        life: 0.55 + Math.random() * 0.4, age: 0, color: color, r: 2 + Math.random() * 3.5 });
+    }
+  }
+  function floater(x, y, text, color, big) {
+    floaters.push({ x: x, y: y, text: text, color: color, age: 0, big: !!big });
+  }
+  function serveMug(m) {
+    var golden = m.kind === "golden";
+    var pts = L.scorePoints(L.MUG_POINTS, S.combo, golden);
+    S.score += pts;
+    S.served++;
+    if (golden) S.goldenServed++;
+    S.chain++;
+    var newCombo = L.comboForChain(S.chain);
+    if (newCombo > S.combo) { S.combo = newCombo; floater(m.x, L.MUG_Y - 96, "COMBO x" + S.combo + "!", "#ffd94d", true); }
+    floater(m.x, L.MUG_Y - 52, "+" + pts + (golden ? " ★" : ""), golden ? "#ffd94d" : "#bffcff", golden);
+    floater(m.x, L.MUG_Y - 24, "SERVED!", "#8dff9a", false);
+    burst(m.x, L.MUG_Y + 18, golden ? "#ffd94d" : "#ffb066", golden ? 40 : 24, 260);
+    burst(m.x, L.MUG_Y + 18, "#ffffff", 12, 170);
+    tone(golden ? 920 : 560 + S.combo * 55, 0.16, "triangle", 0.12, golden ? 1400 : 860);
+    buzz(golden ? 35 : 12);
+  }
+  function shatterMug(m) {
+    S.hits++;
+    S.hearts--;
+    S.shattered++;
+    S.chain = 0; S.combo = 1;
+    floater(m.x, L.MUG_Y - 56, "SHATTERED! -1 ♥", "#ff5d7a", true);
+    burst(m.x, L.MUG_Y + 34, "#4a4a58", 26, 300);
+    burst(m.x, L.MUG_Y + 34, "#ff5d7a", 16, 240);
+    burst(m.x, L.MUG_Y + 34, "#8a4a22", 18, 220);
+    tone(220, 0.4, "sawtooth", 0.1, 60);
+    buzz(90);
+    if (S.hearts <= 0) endGame();
+  }
+  function endGame() {
+    if (S.screen !== "playing") return;
+    var bonus = L.flawlessBonus(S.hits, S.served);
+    S.flawless = bonus > 0;
+    S.score += bonus;
+    S.screen = "over";
+    overAt = performance.now();
+    pouring = false; pourHeld = false;
+    if (S.score > S.best) {
+      S.best = S.score;
+      try { localStorage.setItem("neon_cocoa_best", String(S.best)); } catch (e) {}
+    }
+    tone(660, 0.25, "triangle", 0.12); setTimeout(function () { tone(880, 0.3, "triangle", 0.12); }, 160);
+  }
+  function gustActive() { return gust.phase === "blow"; }
+  function streamX() { return L.streamXAt(kettle.x, gust.dir, gustActive()); }
+
+  // ---- input ----
+  function toWorld(cx, cy) {
+    return { x: (cx - offX) / scale, y: (cy - offY) / scale };
+  }
+  var dragging = false;
+  function pointerDown(cx, cy) {
+    audio();
+    if (S.screen === "title") { reset(); return; }
+    if (S.screen === "over") {
+      if (performance.now() - overAt > 700) reset();
+      return;
+    }
+    dragging = true;
+    pourHeld = true;               // hold = pour, drag = aim, same finger
+    kettle.tx = L.clampKettle(toWorld(cx, cy).x, WW);
+  }
+  function pointerMove(cx, cy) {
+    if (!dragging || S.screen !== "playing") return;
+    kettle.tx = L.clampKettle(toWorld(cx, cy).x, WW);
+  }
+  canvas.addEventListener("pointerdown", function (e) { pointerDown(e.clientX, e.clientY); });
+  canvas.addEventListener("pointermove", function (e) { pointerMove(e.clientX, e.clientY); });
+  window.addEventListener("pointerup", function () { dragging = false; pourHeld = false; });
+  window.addEventListener("pointercancel", function () { dragging = false; pourHeld = false; });
+  window.addEventListener("keydown", function (e) {
+    var k = e.key.toLowerCase();
+    keys[k] = true;
+    if (k === "m") muted = !muted;
+    if (e.key === " " && S.screen === "playing") pourHeld = true;
+    if ((e.key === " " || e.key === "Enter") && S.screen !== "playing") pointerDown(VW / 2, VH / 2);
+    if (["arrowleft", "arrowright", " "].indexOf(k) >= 0) e.preventDefault();
+  });
+  window.addEventListener("keyup", function (e) {
+    keys[e.key.toLowerCase()] = false;
+    if (e.key === " ") pourHeld = false;
+  });
+
+  // ---- update ----
+  function updateGust(dt) {
+    gust.timer -= dt;
+    if (gust.timer > 0) return;
+    if (gust.phase === "calm") {
+      gust.phase = "warn"; gust.timer = 1.3;
+      gust.dir = Math.random() < 0.5 ? -1 : 1;
+      floater(WW / 2, 300, "STEAM GUST " + (gust.dir > 0 ? ">>>" : "<<<"), "#9fd8ff", true);
+      tone(440, 0.18, "sine", 0.07, 620);
+    } else if (gust.phase === "warn") {
+      gust.phase = "blow"; gust.timer = 2.8;
+      tone(300, 0.5, "sine", 0.06, 520);
+    } else {
+      gust.phase = "calm"; gust.timer = 8 + Math.random() * 3;
+    }
+  }
+  function update(dt) {
+    for (var i = particles.length - 1; i >= 0; i--) {
+      var p = particles[i]; p.age += dt;
+      p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 460 * dt;
+      if (p.age >= p.life) particles.splice(i, 1);
+    }
+    for (i = floaters.length - 1; i >= 0; i--) {
+      floaters[i].age += dt; floaters[i].y -= 46 * dt;
+      if (floaters[i].age > 1.05) floaters.splice(i, 1);
+    }
+    for (i = droplets.length - 1; i >= 0; i--) {
+      var d = droplets[i]; d.age += dt;
+      d.x += d.vx * dt; d.y += d.vy * dt; d.vy += 900 * dt;
+      if (d.y > L.BELT_Y + 6 || d.age > 1.2) droplets.splice(i, 1);
+    }
+    if (S.screen !== "playing") return;
+    elapsed += dt;
+    S.timeLeft = L.timeLeftAt(elapsed);
+    if (S.timeLeft <= 0) { endGame(); return; }
+    updateGust(dt);
+
+    var belt = L.beltSpeedAt(elapsed);
+    beltOff = (beltOff + belt * dt) % 56;
+
+    if (AUTO) {
+      // pick the mug closest to leaving that is safe to fill
+      var target = null;
+      for (i = 0; i < mugs.length; i++) {
+        var m = mugs[i];
+        if (m.kind === "cracked") continue;
+        if (m.x < 30 || m.x > WW - 46) continue;
+        if (!target || m.x > target.x) target = m;
+      }
+      if (target) {
+        var aimX = target.x + belt * 0.12 - L.gustOffset(gust.dir, gustActive());
+        kettle.tx = L.clampKettle(aimX, WW);
+        var sx = streamX();
+        var crackedNear = false;
+        for (i = 0; i < mugs.length; i++) {
+          if (mugs[i].kind === "cracked" && L.streamHitsMug(sx, mugs[i].x)) crackedNear = true;
+        }
+        pourHeld = Math.abs(sx - target.x) < 24 && !crackedNear;
+      } else {
+        pourHeld = false;
+        kettle.tx = L.clampKettle(WW * 0.42, WW);
+      }
+    }
+    var kx = (keys["arrowright"] || keys["d"] ? 1 : 0) - (keys["arrowleft"] || keys["a"] ? 1 : 0);
+    if (kx) kettle.tx = L.clampKettle(kettle.x + kx * L.KEY_SPEED * dt * 3.2, WW);
+    var prevX = kettle.x;
+    kettle.x = L.stepToward(kettle.x, kettle.tx, kx ? L.KEY_SPEED : L.KETTLE_SPEED, dt);
+    kettle.tilt = L.clamp((kettle.x - prevX) / Math.max(dt, 0.001) / 2600, -0.22, 0.22);
+    pouring = pourHeld;
+
+    spawnTimer -= dt;
+    if (spawnTimer <= 0) {
+      spawnMug();
+      spawnTimer = L.spawnIntervalAt(elapsed, WW);
+    }
+
+    var sxNow = streamX();
+    if (pouring) {
+      for (i = 0; i < 3; i++) {
+        droplets.push({ x: sxNow + (Math.random() - 0.5) * 9, y: L.MUG_Y + 6 + Math.random() * 30,
+          vx: (Math.random() - 0.5) * 90, vy: 60 + Math.random() * 120, age: 0 });
+      }
+    }
+    for (i = mugs.length - 1; i >= 0; i--) {
+      var mug = mugs[i];
+      mug.x += belt * dt;
+      mug.pop = Math.min(1, mug.pop + dt * 3.4);
+      if (pouring && L.streamHitsMug(sxNow, mug.x)) {
+        mug.fill = L.fillAfter(mug.fill, dt);
+        if (Math.random() < 0.35) {
+          particles.push({ x: mug.x + (Math.random() - 0.5) * 40, y: L.MUG_Y + 8,
+            vx: (Math.random() - 0.5) * 60, vy: -50 - Math.random() * 60,
+            life: 0.7, age: 0, color: "rgba(255,255,255,0.85)", r: 3 + Math.random() * 4 });
+        }
+        if (L.isFull(mug.fill)) {
+          mugs.splice(i, 1);
+          if (mug.kind === "cracked") shatterMug(mug); else serveMug(mug);
+          if (S.screen !== "playing") return;
+          continue;
+        }
+      }
+      if (L.mugExited(mug.x, WW)) {
+        mugs.splice(i, 1);
+        if (mug.kind === "cracked") {
+          floater(WW - 70, L.MUG_Y - 40, "DODGED!", "#8dff9a", false);
+        } else {
+          S.missed++;
+          S.chain = 0; S.combo = 1;
+          floater(WW - 78, L.MUG_Y - 40, "UNFILLED!", "#9fd8ff", false);
+          tone(320, 0.2, "sine", 0.07, 170);
+        }
+      }
+    }
+  }
+
+  // ---- draw ----
+  function rr(x, y, w, h, r) {
+    r = Math.max(0, Math.min(r, w / 2, h / 2));
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+  function text(str, x, y, size, color, align, weight) {
+    ctx.font = (weight || 800) + " " + size + "px 'Segoe UI',system-ui,sans-serif";
+    ctx.textAlign = align || "center";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = color;
+    ctx.fillText(str, x, y);
+  }
+  function drawScene() {
+    var g = ctx.createLinearGradient(0, 0, 0, WH);
+    g.addColorStop(0, "#2a1440"); g.addColorStop(0.55, "#1d0f30"); g.addColorStop(1, "#160b24");
+    ctx.fillStyle = g; ctx.fillRect(0, 0, WW, WH);
+    // cafe window with falling snow (left) + menu board (right)
+    ctx.fillStyle = "#13235c";
+    rr(26, L.HUD_H + 62, 128, 122, 14); ctx.fill();
+    ctx.strokeStyle = "#8a5a2e"; ctx.lineWidth = 6; rr(26, L.HUD_H + 62, 128, 122, 14); ctx.stroke();
+    ctx.strokeStyle = "rgba(138,90,46,0.8)"; ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.moveTo(90, L.HUD_H + 62); ctx.lineTo(90, L.HUD_H + 184); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(26, L.HUD_H + 123); ctx.lineTo(154, L.HUD_H + 123); ctx.stroke();
+    ctx.fillStyle = "#f4f8ff";
+    ctx.beginPath(); ctx.arc(126, L.HUD_H + 90, 15, 0, 6.283); ctx.fill();
+    ctx.fillStyle = "#13235c";
+    ctx.beginPath(); ctx.arc(134, L.HUD_H + 84, 13, 0, 6.283); ctx.fill();
+    for (var i = 0; i < sparkles.length; i++) {
+      var sp = sparkles[i];
+      var sy = L.HUD_H + 66 + ((sp.y * 114 + elapsed * sp.fall) % 114);
+      ctx.globalAlpha = 0.5 + 0.35 * Math.sin(elapsed * 2 + sp.ph);
+      ctx.fillStyle = "#ffffff";
+      ctx.beginPath(); ctx.arc(32 + sp.x * 116, sy, sp.s, 0, 6.283); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    // menu board
+    ctx.fillStyle = "#241536";
+    rr(WW - 168, L.HUD_H + 62, 142, 122, 12); ctx.fill();
+    ctx.strokeStyle = "#8a5a2e"; ctx.lineWidth = 5; rr(WW - 168, L.HUD_H + 62, 142, 122, 12); ctx.stroke();
+    text("☕ MENU", WW - 97, L.HUD_H + 86, 19, "#ffd94d");
+    text("cocoa ..... 100", WW - 97, L.HUD_H + 116, 15, "#e8ecff", "center", 600);
+    text("golden .... 500", WW - 97, L.HUD_H + 140, 15, "#ffd94d", "center", 600);
+    text("cracked ... NO!", WW - 97, L.HUD_H + 164, 15, "#ff5d7a", "center", 600);
+    // string lights
+    var bulbCols = ["#ff5d8f", "#ffd94d", "#6cf0ff", "#8dff9a", "#b18cff"];
+    var bi = 0;
+    for (var px = 40; px < WW - 20; px += 42) {
+      var by = L.HUD_H + 14 + Math.sin(px / 55) * 6;
+      ctx.fillStyle = bulbCols[bi % bulbCols.length];
+      ctx.shadowColor = bulbCols[bi % bulbCols.length]; ctx.shadowBlur = 10;
+      ctx.beginPath(); ctx.arc(px, by, 4.5, 0, 6.283); ctx.fill();
+      bi++;
+    }
+    ctx.shadowBlur = 0;
+    // shelves with jars (gameplay only; title text sits here)
+    if (S.screen === "playing") {
+    ctx.fillStyle = "#4a2c14";
+    ctx.fillRect(WW * 0.36, 284, WW * 0.28, 8);
+    var jarCols = ["#ff5d8f", "#ffd94d", "#2ee6a8", "#6cf0ff"];
+    for (i = 0; i < 4; i++) {
+      var jx = WW * 0.38 + i * WW * 0.065;
+      ctx.fillStyle = jarCols[i];
+      rr(jx, 252, 26, 32, 6); ctx.fill();
+      ctx.fillStyle = "#ffffff";
+      ctx.beginPath(); ctx.arc(jx + 13, 260, 5, 0, 6.283); ctx.fill();
+    }
+    }
+    // gust warning / wind arrows
+    if (gust.phase !== "calm") {
+      var warn = gust.phase === "warn";
+      ctx.globalAlpha = warn ? 0.45 + 0.35 * Math.sin(elapsed * 10) : 0.85;
+      ctx.fillStyle = warn ? "#ffd94d" : "#9fd8ff";
+      var arrow = gust.dir > 0 ? ">>>" : "<<<";
+      text((warn ? "STEAM GUST " : "GUST! ") + arrow, WW / 2, 354, 24, ctx.fillStyle);
+      ctx.strokeStyle = warn ? "#ffd94d" : "#9fd8ff";
+      ctx.lineWidth = 4; ctx.lineCap = "round";
+      for (i = 0; i < 5; i++) {
+        var wy = 380 + i * 34;
+        var wx = ((elapsed * 320 * gust.dir + i * 130) % (WW + 160) + WW + 160) % (WW + 160) - 80;
+        ctx.beginPath();
+        ctx.moveTo(wx, wy);
+        ctx.quadraticCurveTo(wx + gust.dir * 34, wy - 9, wx + gust.dir * 68, wy);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(wx + gust.dir * 68, wy);
+        ctx.lineTo(wx + gust.dir * 54, wy - 7);
+        ctx.moveTo(wx + gust.dir * 68, wy);
+        ctx.lineTo(wx + gust.dir * 54, wy + 7);
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+    }
+    // rail
+    ctx.fillStyle = "#3a3f5c";
+    ctx.fillRect(14, 118, WW - 28, 10);
+    ctx.fillStyle = "#6cf0ff";
+    ctx.shadowColor = "#6cf0ff"; ctx.shadowBlur = 8;
+    ctx.fillRect(14, 121, WW - 28, 3);
+    ctx.shadowBlur = 0;
+    for (px = 30; px < WW - 14; px += 46) {
+      ctx.fillStyle = "#565d85";
+      ctx.beginPath(); ctx.arc(px, 123, 4, 0, 6.283); ctx.fill();
+    }
+    drawStream();
+    drawKettle();
+    drawBelt();
+    for (i = 0; i < mugs.length; i++) drawMug(mugs[i]);
+    // droplets
+    ctx.fillStyle = "#a85a28";
+    for (i = 0; i < droplets.length; i++) {
+      ctx.beginPath(); ctx.arc(droplets[i].x, droplets[i].y, 3.2, 0, 6.283); ctx.fill();
+    }
+    for (i = 0; i < particles.length; i++) {
+      var p = particles[i];
+      ctx.globalAlpha = Math.max(0, 1 - p.age / p.life);
+      ctx.fillStyle = p.color;
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, 6.283); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    for (i = 0; i < floaters.length; i++) {
+      var fl = floaters[i];
+      ctx.globalAlpha = Math.max(0, 1 - fl.age / 1.05);
+      ctx.shadowColor = "rgba(10,8,32,0.85)"; ctx.shadowBlur = 6;
+      text(fl.text, fl.x, fl.y, fl.big ? 30 : 22, fl.color);
+      ctx.shadowBlur = 0;
+    }
+    ctx.globalAlpha = 1;
+  }
+  function drawStream() {
+    if (!pouring && S.screen === "playing") return;
+    if (S.screen === "over") return;
+    var sx = streamX();
+    var bend = L.gustOffset(gust.dir, gustActive());
+    // wavy cocoa stream from spout to mug height, bending with the gust
+    ctx.lineCap = "round";
+    for (var pass = 0; pass < 2; pass++) {
+      ctx.strokeStyle = pass === 0 ? "rgba(122,62,24,0.55)" : "#c97a36";
+      ctx.lineWidth = pass === 0 ? 15 : 8;
+      ctx.beginPath();
+      var steps = 16;
+      for (var i = 0; i <= steps; i++) {
+        var t = i / steps;
+        var x = kettle.x + bend * t * t + Math.sin(elapsed * 22 + t * 9) * 3 * t;
+        var y = L.SPOUT_Y + (L.MUG_Y + 10 - L.SPOUT_Y) * t;
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    }
+    ctx.strokeStyle = "rgba(255,214,170,0.8)";
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    for (i = 0; i <= steps; i++) {
+      t = i / steps;
+      x = kettle.x + bend * t * t + Math.sin(elapsed * 22 + t * 9) * 3 * t - 2;
+      y = L.SPOUT_Y + (L.MUG_Y + 10 - L.SPOUT_Y) * t;
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+    // splash crown where it lands
+    ctx.fillStyle = "#c97a36";
+    ctx.beginPath(); ctx.ellipse(sx, L.MUG_Y + 12, 20, 6, 0, 0, 6.283); ctx.fill();
+  }
+  function drawKettle() {
+    ctx.save();
+    ctx.translate(kettle.x, 168);
+    ctx.rotate(kettle.tilt);
+    // trolley on the rail
+    ctx.fillStyle = "#565d85";
+    rr(-26, -58, 52, 16, 6); ctx.fill();
+    ctx.fillStyle = "#23263e";
+    ctx.beginPath(); ctx.arc(-16, -42, 8, 0, 6.283); ctx.fill();
+    ctx.beginPath(); ctx.arc(16, -42, 8, 0, 6.283); ctx.fill();
+    ctx.strokeStyle = "#8a90b8"; ctx.lineWidth = 5;
+    ctx.beginPath(); ctx.moveTo(0, -44); ctx.lineTo(0, -30); ctx.stroke();
+    // handle
+    ctx.strokeStyle = "#2b2b38"; ctx.lineWidth = 8; ctx.lineCap = "round";
+    ctx.beginPath(); ctx.arc(0, -18, 34, Math.PI * 1.08, Math.PI * 1.92); ctx.stroke();
+    // body (gradient created after translate, local coords)
+    ctx.shadowColor = "#ff8c42"; ctx.shadowBlur = pouring ? 30 : 16;
+    var g = ctx.createRadialGradient(-16, -8, 8, 0, 8, 58);
+    g.addColorStop(0, "#ffe0b8"); g.addColorStop(0.45, "#ff9a4d"); g.addColorStop(1, "#d95f1e");
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.moveTo(-40, 34);
+    ctx.quadraticCurveTo(-48, -14, -24, -28);
+    ctx.lineTo(24, -28);
+    ctx.quadraticCurveTo(48, -14, 40, 34);
+    ctx.quadraticCurveTo(0, 46, -40, 34);
+    ctx.closePath(); ctx.fill();
+    ctx.shadowBlur = 0;
+    // lid + knob
+    ctx.fillStyle = "#b34a14";
+    ctx.beginPath(); ctx.ellipse(0, -28, 26, 8, 0, 0, 6.283); ctx.fill();
+    ctx.fillStyle = "#2b2b38";
+    ctx.beginPath(); ctx.arc(0, -38, 7, 0, 6.283); ctx.fill();
+    // side spout (decorative) + bottom nozzle the stream pours from
+    ctx.fillStyle = "#e87a2e";
+    ctx.beginPath();
+    ctx.moveTo(34, -6); ctx.lineTo(62, -30); ctx.lineTo(66, -18); ctx.lineTo(42, 12);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = "#8a3d10";
+    ctx.beginPath();
+    ctx.moveTo(-11, 40); ctx.lineTo(11, 40); ctx.lineTo(6, 54); ctx.lineTo(-6, 54);
+    ctx.closePath(); ctx.fill();
+    // face
+    ctx.fillStyle = "#2b2b38";
+    ctx.beginPath(); ctx.arc(-14, 2, 4, 0, 6.283); ctx.fill();
+    ctx.beginPath(); ctx.arc(14, 2, 4, 0, 6.283); ctx.fill();
+    ctx.strokeStyle = "#2b2b38"; ctx.lineWidth = 3.5;
+    ctx.beginPath(); ctx.arc(0, 8, 13, 0.3, Math.PI - 0.3); ctx.stroke();
+    ctx.fillStyle = "rgba(255,93,143,0.55)";
+    ctx.beginPath(); ctx.arc(-26, 12, 6.5, 0, 6.283); ctx.fill();
+    ctx.beginPath(); ctx.arc(26, 12, 6.5, 0, 6.283); ctx.fill();
+    // steam curls
+    ctx.strokeStyle = "rgba(255,255,255,0.75)"; ctx.lineWidth = 4;
+    for (var i = -1; i <= 1; i++) {
+      var ph = elapsed * 2.4 + i * 1.4;
+      ctx.beginPath();
+      ctx.moveTo(i * 16, -44);
+      ctx.quadraticCurveTo(i * 16 + Math.sin(ph) * 8, -60, i * 16 + Math.sin(ph + 1) * 10, -76);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+  function drawBelt() {
+    // counter
+    ctx.fillStyle = "#3a2110";
+    ctx.fillRect(0, L.BELT_Y + 34, WW, WH - L.BELT_Y - 34);
+    ctx.fillStyle = "#5a3418";
+    ctx.fillRect(0, L.BELT_Y + 34, WW, 8);
+    // belt band with moving chevrons
+    ctx.fillStyle = "#23263e";
+    ctx.fillRect(0, L.BELT_Y, WW, 34);
+    ctx.strokeStyle = "#6cf0ff"; ctx.lineWidth = 3;
+    ctx.shadowColor = "#6cf0ff"; ctx.shadowBlur = 7;
+    ctx.beginPath(); ctx.moveTo(0, L.BELT_Y + 2); ctx.lineTo(WW, L.BELT_Y + 2); ctx.stroke();
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = "rgba(159,216,255,0.65)"; ctx.lineWidth = 5; ctx.lineCap = "round";
+    for (var x = -56 + beltOff; x < WW + 20; x += 56) {
+      ctx.beginPath();
+      ctx.moveTo(x, L.BELT_Y + 24);
+      ctx.lineTo(x + 14, L.BELT_Y + 12);
+      ctx.lineTo(x + 28, L.BELT_Y + 24);
+      ctx.stroke();
+    }
+    // rollers
+    for (x = 26; x < WW; x += 74) {
+      ctx.fillStyle = "#454b73";
+      ctx.beginPath(); ctx.arc(x, L.BELT_Y + 46, 10, 0, 6.283); ctx.fill();
+      ctx.fillStyle = "#23263e";
+      ctx.beginPath(); ctx.arc(x, L.BELT_Y + 46, 4, 0, 6.283); ctx.fill();
+    }
+    text("☕  FRESH COCOA  ☕", WW / 2, WH - 16, 15, "#c99a68", "center", 700);
+  }
+  function drawMug(m) {
+    var w = L.MUG_W, h = L.MUG_H;
+    var bob = Math.sin(elapsed * 9 + m.wob) * 1.6;
+    ctx.save();
+    ctx.translate(m.x, L.MUG_Y + bob);
+    var s = 0.55 + 0.45 * m.pop;
+    ctx.scale(s, s);
+    var golden = m.kind === "golden", cracked = m.kind === "cracked";
+    // shadow on belt
+    ctx.fillStyle = "rgba(0,0,0,0.4)";
+    ctx.beginPath(); ctx.ellipse(2, h + 4, w * 0.52, 8, 0, 0, 6.283); ctx.fill();
+    // handle
+    ctx.strokeStyle = golden ? "#d9a51e" : (cracked ? "#33333f" : m.col);
+    ctx.lineWidth = 9; ctx.lineCap = "round";
+    ctx.beginPath(); ctx.arc(w / 2 + 8, h * 0.52, 17, -1.25, 1.25); ctx.stroke();
+    // body
+    var bodyCol = golden ? "#ffd94d" : (cracked ? "#3d3d4a" : m.col);
+    ctx.shadowColor = golden ? "#ffd94d" : (cracked ? "#ff5d7a" : m.col);
+    ctx.shadowBlur = golden ? 26 : (cracked ? 12 : 10);
+    var g = ctx.createLinearGradient(-w / 2, 0, w / 2, 0);
+    g.addColorStop(0, bodyCol); g.addColorStop(0.5, "#ffffff"); g.addColorStop(0.62, bodyCol); g.addColorStop(1, bodyCol);
+    // keep the sheen subtle by overlaying body color with alpha
+    ctx.fillStyle = bodyCol;
+    rr(-w / 2, 0, w, h, 12); ctx.fill();
+    ctx.globalAlpha = cracked ? 0.12 : 0.35;
+    ctx.fillStyle = g;
+    rr(-w / 2, 0, w, h, 12); ctx.fill();
+    ctx.globalAlpha = 1;
+    ctx.shadowBlur = 0;
+    // cocoa fill (clipped inside the mug)
+    if (m.fill > 0) {
+      ctx.save();
+      rr(-w / 2 + 5, 5, w - 10, h - 10, 9); ctx.clip();
+      var fh = (h - 14) * (m.fill / 100);
+      ctx.fillStyle = "#7a3e18";
+      ctx.fillRect(-w / 2 + 5, h - 7 - fh, w - 10, fh);
+      ctx.fillStyle = "#a85a28";
+      ctx.beginPath(); ctx.ellipse(0, h - 7 - fh, (w - 10) / 2, 6, 0, 0, 6.283); ctx.fill();
+      // marshmallows once it's nicely full
+      if (m.fill > 55) {
+        ctx.fillStyle = "#ffffff";
+        var mm = [[-16, -2], [2, -5], [18, -1]];
+        for (var i = 0; i < mm.length; i++) {
+          rr(mm[i][0] - 8, h - 7 - fh + mm[i][1] - 6, 16, 11, 5); ctx.fill();
+        }
+      }
+      ctx.restore();
+    }
+    // rim
+    ctx.strokeStyle = golden ? "#fff3c4" : (cracked ? "#5a5a6a" : "#ffffff");
+    ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.ellipse(0, 3, w / 2 - 2, 8, 0, 0, 6.283); ctx.stroke();
+    ctx.fillStyle = m.fill > 4 ? "#8a4a22" : "rgba(20,12,30,0.55)";
+    ctx.beginPath(); ctx.ellipse(0, 3, w / 2 - 7, 6, 0, 0, 6.283); ctx.fill();
+    if (golden) {
+      text("★", 0, h * 0.55, 34, "#fff3c4");
+    } else if (cracked) {
+      // obvious red crack + label
+      ctx.strokeStyle = "#ff3b57"; ctx.lineWidth = 4; ctx.lineCap = "round";
+      ctx.shadowColor = "#ff3b57"; ctx.shadowBlur = 8;
+      ctx.beginPath();
+      ctx.moveTo(-14, 6); ctx.lineTo(-4, 24); ctx.lineTo(-16, 38); ctx.lineTo(-5, 56); ctx.lineTo(-12, 72);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(-4, 24); ctx.lineTo(12, 34); ctx.lineTo(8, 50);
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+      text("✕", 16, 18, 22, "#ff3b57");
+    } else {
+      text("☕", 0, h * 0.58, 26, "rgba(255,255,255,0.92)");
+    }
+    // steam when part-filled
+    if (m.fill > 25) {
+      ctx.strokeStyle = "rgba(255,255,255,0.7)"; ctx.lineWidth = 3.5;
+      for (var j = -1; j <= 1; j += 2) {
+        var ph = elapsed * 2.8 + m.steam + j;
+        ctx.beginPath();
+        ctx.moveTo(j * 13, -8);
+        ctx.quadraticCurveTo(j * 13 + Math.sin(ph) * 6, -22, j * 13 + Math.sin(ph + 1) * 8, -34);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+    // fill bar + cracked label (unscaled, above the mug)
+    var bx = m.x - 34, by = L.MUG_Y - 30 + bob;
+    ctx.fillStyle = "rgba(10,8,32,0.6)";
+    rr(bx, by, 68, 10, 5); ctx.fill();
+    if (m.fill > 0) {
+      ctx.fillStyle = cracked ? "#ff3b57" : (golden ? "#ffd94d" : "#ffb066");
+      rr(bx, by, 68 * Math.min(1, m.fill / 100), 10, 5); ctx.fill();
+    }
+    if (cracked) {
+      ctx.shadowColor = "rgba(10,8,32,0.9)"; ctx.shadowBlur = 5;
+      text("CRACKED!", m.x, by - 16, 16, "#ff5d7a");
+      ctx.shadowBlur = 0;
+    } else if (golden) {
+      text("★ GOLDEN ★", m.x, by - 16, 15, "#ffd94d");
+    }
+  }
+  function drawHUD() {
+    ctx.fillStyle = "rgba(16,8,32,0.94)";
+    ctx.fillRect(0, 0, WW, L.HUD_H);
+    text("SCORE", 66, 20, 13, "#ffc9a3");
+    text(String(S.score), 66, 48, 30, "#ffffff");
+    text("TIME", WW / 2, 20, 13, "#ffc9a3");
+    text(String(Math.ceil(S.timeLeft)), WW / 2, 48, 32, S.timeLeft <= 10 ? "#ff5d7a" : "#ffb066");
+    var hearts = "";
+    for (var i = 0; i < L.MAX_HEARTS; i++) hearts += i < S.hearts ? "♥" : "♡";
+    text(hearts, WW - 70, 30, 26, "#ff5d7a");
+    text("COMBO x" + S.combo, WW - 70, 58, 16, S.combo >= 4 ? "#ffd94d" : "#b18cff");
+    ctx.fillStyle = "rgba(255,255,255,0.14)";
+    ctx.fillRect(0, L.HUD_H - 5, WW, 5);
+    ctx.fillStyle = S.timeLeft <= 10 ? "#ff5d7a" : "#ffb066";
+    ctx.fillRect(0, L.HUD_H - 5, WW * (S.timeLeft / L.GAME_TIME), 5);
+  }
+  function drawTitle() {
+    drawScene();
+    ctx.fillStyle = "rgba(16,8,32,0.52)";
+    ctx.fillRect(0, L.HUD_H, WW, WH - L.HUD_H);
+    text("☕ NEON ☕", WW / 2, 284, 30, "#ffc9a3");
+    text("COCOA", WW / 2, 340, 58, "#ffffff");
+    text("Day 92 · 60 seconds of cocoa pouring!", WW / 2, 384, 18, "#ffe8d6", "center", 600);
+    text("Drag + HOLD to pour · fill mugs: 100 x combo", WW / 2, 428, 16, "#e8ecff", "center", 600);
+    text("Chain 4 serves = combo x5 · golden mugs 5x", WW / 2, 456, 16, "#ffd94d", "center", 600);
+    text("Never fill a CRACKED mug — gusts bend the stream!", WW / 2, 484, 16, "#ff9a9a", "center", 600);
+    var pulse = 1 + Math.sin(elapsed * 4) * 0.04;
+    ctx.save(); ctx.translate(WW / 2, 578); ctx.scale(pulse, pulse);
+    ctx.fillStyle = "#d95f1e"; rr(-132, -32, 264, 64, 32); ctx.fill();
+    text("▶  START POURING", 0, 2, 23, "#ffffff");
+    ctx.restore();
+    if (S.best > 0) text("Best: " + S.best, WW / 2, 644, 18, "#ffc9a3", "center", 600);
+  }
+  function drawOver() {
+    drawScene();
+    ctx.fillStyle = "rgba(16,8,32,0.62)";
+    ctx.fillRect(0, L.HUD_H, WW, WH - L.HUD_H);
+    text(S.hearts <= 0 ? "COCOA CATASTROPHE!" : "LAST CALL!", WW / 2, 250, 40, "#ffffff");
+    text("Score " + S.score, WW / 2, 312, 40, "#ffb066");
+    text("Mugs served: " + S.served + "  (★ " + S.goldenServed + " golden)", WW / 2, 366, 20, "#e8ecff", "center", 600);
+    text("Unfilled: " + S.missed + "   Shattered: " + S.shattered, WW / 2, 398, 18, "#ffe8d6", "center", 600);
+    if (S.flawless) text("FLAWLESS +500 — not one crack!", WW / 2, 436, 20, "#ffd94d");
+    text("Best: " + S.best, WW / 2, 476, 19, "#ffc9a3", "center", 600);
+    ctx.fillStyle = "#d95f1e"; rr(WW / 2 - 132, 512, 264, 64, 32); ctx.fill();
+    text("↻  POUR AGAIN", WW / 2, 545, 24, "#ffffff");
+  }
+  function draw() {
+    var dpr = canvas._dpr || 1;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = "#160b24";
+    ctx.fillRect(0, 0, VW, VH);
+    ctx.translate(offX, offY);
+    ctx.scale(scale, scale);
+    if (S.screen === "title") drawTitle();
+    else if (S.screen === "over") drawOver();
+    else drawScene();
+    drawHUD();
+  }
+
+  var last = performance.now();
+  function frame(now) {
+    var dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
+    last = now;
+    if (S.screen !== "playing") elapsed += dt;
+    update(dt);
+    draw();
+    requestAnimationFrame(frame);
+  }
+  // seed a pretty title scene: kettle pouring into a golden mug
+  kettle.x = WW / 2; kettle.tx = kettle.x;
+  pouring = true;
+  spawnCount = 5; spawnMugAt(Math.round(WW / 2), "golden", 72);
+  spawnCount = 1; spawnMugAt(Math.round(WW * 0.18), "normal", 35);
+  spawnCount = 2; spawnMugAt(Math.round(WW * 0.82), "cracked", 0);
+  mugs.forEach(function (m) { m.pop = 1; });
+  spawnCount = 0;
+  if (AUTO) reset();
+  requestAnimationFrame(frame);
+
+  window.__game = {
+    state: function () {
+      var o = {}; for (var k in S) o[k] = S[k];
+      o.elapsed = elapsed;
+      o.kettle = { x: kettle.x, tx: kettle.tx };
+      o.pouring = pouring;
+      o.streamX = streamX();
+      o.gust = { phase: gust.phase, dir: gust.dir };
+      o.mugCount = mugs.length;
+      o.world = { w: WW, h: WH };
+      return o;
+    },
+    kettle: kettle,
+    mugs: function () { return mugs; },
+    start: reset,
+    spawnMugAt: spawnMugAt,
+    clearAll: function () { mugs = []; spawnTimer = 999; gust = { phase: "calm", dir: 1, timer: 999 }; },
+    setChain: function (n) { S.chain = n; S.combo = L.comboForChain(n); },
+    placeKettle: function (x) { kettle.x = x; kettle.tx = x; },
+    setPouring: function (v) { pourHeld = !!v; pouring = !!v; },
+    setGust: function (dir, phase) { gust.dir = dir; gust.phase = phase || "blow"; gust.timer = 999; },
+    setTimeLeft: function (t) { elapsed = L.GAME_TIME - t; S.timeLeft = t; },
+    world: function () { return { w: WW, h: WH }; },
+    setElapsed: function (t) { elapsed = t; S.timeLeft = L.timeLeftAt(t); }
+  };
+})();
+</script>
+</body>
+</html>
