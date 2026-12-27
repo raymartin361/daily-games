@@ -1,0 +1,715 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Neon Domino — Day 93</title>
+<meta name="description" content="Neon Domino — 60 seconds of domino rally chaos! Tap glowing gaps to place dominoes and tap cracked dominoes to yank them out before the falling wave arrives. Golden gaps pay 5x!">
+<script data-goatcounter="https://raymartin.goatcounter.com/count" async src="//gc.zgo.at/count.js"></script>
+<style>
+html,body{overflow:hidden;position:fixed;width:100%;overscroll-behavior:none}
+html,body{height:100%;margin:0;padding:0;background:#0a0f2e;touch-action:none;-webkit-user-select:none;user-select:none;font-family:'Segoe UI',system-ui,sans-serif}
+#c{position:fixed;inset:0;display:block;touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+/* Neon Domino — Day 93. 60-second domino rally.
+   A falling wave races along 3 snake rows of dominoes. TAP a glowing
+   empty GAP to place a domino (+100 x combo), TAP a red CRACKED domino
+   to yank it out (+100 x combo) before the wave reaches it. GOLDEN
+   gaps pay 5x. Wave hits an empty gap or a cracked domino: chain
+   breaks, -1 heart (3), combo resets. Chain 4 fixes raises combo
+   x1->x5. Flawless +500. Wave speeds up. M mutes.
+   $1 contest (Day 93): seed fetched at start, sparse input snapshot
+   recorded, contest code fetched once at game over and shown on the
+   share card. Any failure = contest unavailable, game unaffected. */
+if (typeof document !== "undefined") {
+  document.addEventListener("touchmove", function (e) { e.preventDefault(); }, { passive: false });
+}
+
+//LOGIC-START
+var DominoLogic = (function () {
+  var W = 480, H = 720, GAME_TIME = 60, MAX_HEARTS = 3, HUD_H = 76;
+  var POINTS = 100, FLAWLESS_BONUS = 500, DAY = 93, CAP = 60000;
+  var ROW_Y = [238, 392, 546];
+  var COLORS = ["#ff5d8f", "#2ee6a8", "#6cf0ff", "#b18cff", "#ff8c42", "#ffd94d"];
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  function computeWorld(vw) {
+    var w = Math.round(vw * 0.92);
+    if (w < 480) w = 480;
+    if (w > 1120) w = 1120;
+    return { w: w, h: 720 };
+  }
+  function colsFor(ww) { return clamp(Math.floor((ww - 56) / 60), 6, 16); }
+  function slotX(col, cols, ww) {
+    var margin = 40, span = ww - margin * 2;
+    return cols === 1 ? ww / 2 : margin + span * col / (cols - 1);
+  }
+  // snake order: row0 L->R, row1 R->L, row2 L->R
+  function orderIndex(row, col, cols) {
+    return row * cols + (row % 2 === 1 ? (cols - 1 - col) : col);
+  }
+  function comboForChain(chain) {
+    var c = 1 + Math.floor(chain / 4);
+    return c > 5 ? 5 : c;
+  }
+  function scorePoints(base, combo, golden) { return base * combo * (golden ? 5 : 1); }
+  function flawlessBonus(hits, fixes) { return (hits === 0 && fixes > 0) ? FLAWLESS_BONUS : 0; }
+  function timeLeftAt(elapsed) { return Math.max(0, GAME_TIME - elapsed); }
+  function waveIntervalAt(t) { return 0.52 - 0.22 * (clamp(t, 0, GAME_TIME) / GAME_TIME); }
+  function kindForRoll(r) {
+    if (r < 0.52) return "standing";
+    if (r < 0.76) return "gap";
+    if (r < 0.90) return "cracked";
+    return "golden";
+  }
+  function isFixable(kind) { return kind === "gap" || kind === "golden" || kind === "cracked"; }
+  function waveBreaks(kind) { return kind === "gap" || kind === "golden" || kind === "cracked"; }
+  function makeState() {
+    return { screen: "title", score: 0, best: 0, combo: 1, chain: 0,
+      placed: 0, removed: 0, golden: 0, breaks: 0, hits: 0, boards: 0,
+      hearts: MAX_HEARTS, timeLeft: GAME_TIME, flawless: false };
+  }
+  // mulberry32 seeded rng (contest seed drives board generation)
+  function makeRng(seed) {
+    var a = (seed >>> 0) || 123456789;
+    return function () {
+      a |= 0; a = a + 0x6D2B79F5 | 0;
+      var t = Math.imul(a ^ a >>> 15, 1 | a);
+      t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+      return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
+  }
+  return { W: W, H: H, GAME_TIME: GAME_TIME, MAX_HEARTS: MAX_HEARTS, HUD_H: HUD_H,
+    POINTS: POINTS, FLAWLESS_BONUS: FLAWLESS_BONUS, DAY: DAY, CAP: CAP,
+    ROW_Y: ROW_Y, COLORS: COLORS, clamp: clamp, computeWorld: computeWorld,
+    colsFor: colsFor, slotX: slotX, orderIndex: orderIndex,
+    comboForChain: comboForChain, scorePoints: scorePoints,
+    flawlessBonus: flawlessBonus, timeLeftAt: timeLeftAt,
+    waveIntervalAt: waveIntervalAt, kindForRoll: kindForRoll,
+    isFixable: isFixable, waveBreaks: waveBreaks, makeState: makeState,
+    makeRng: makeRng };
+})();
+if (typeof window !== "undefined") window.DominoLogic = DominoLogic;
+//LOGIC-END
+
+(function () {
+  var L = DominoLogic;
+  var canvas = document.getElementById("c");
+  var ctx = canvas.getContext("2d");
+  var VW = 480, VH = 720, scale = 1, offX = 0, offY = 0;
+  var WW = 480, WH = 720;
+  var AUTO = /[?&]auto=1/.test(location.search);
+  function resize() {
+    var dpr = Math.min(window.devicePixelRatio || 1, 3);
+    VW = window.innerWidth; VH = window.innerHeight;
+    canvas.width = Math.round(VW * dpr);
+    canvas.height = Math.round(VH * dpr);
+    canvas.style.width = VW + "px";
+    canvas.style.height = VH + "px";
+    var world = L.computeWorld(VW);
+    WW = world.w; WH = world.h;
+    scale = Math.min(VW / WW, VH / WH);
+    offX = (VW - WW * scale) / 2;
+    offY = (VH - WH * scale) / 2;
+    canvas._dpr = dpr;
+    layoutSlots();
+  }
+  window.addEventListener("resize", resize);
+  window.addEventListener("orientationchange", resize);
+
+  // ---- audio ----
+  var AC = null, muted = false;
+  function audio() {
+    if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
+    if (AC && AC.state === "suspended") AC.resume();
+    return AC;
+  }
+  function tone(freq, dur, type, vol, slide) {
+    if (muted) return;
+    var ac = audio(); if (!ac) return;
+    var o = ac.createOscillator(), g = ac.createGain();
+    o.type = type || "sine"; o.frequency.value = freq;
+    if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(30, slide), ac.currentTime + dur);
+    g.gain.setValueAtTime(vol || 0.12, ac.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + dur);
+    o.connect(g); g.connect(ac.destination);
+    o.start(); o.stop(ac.currentTime + dur);
+  }
+  function clack(pitch) { tone(900 + pitch * 60, 0.05, "square", 0.045, 500); }
+  function buzz(ms) { if (navigator.vibrate) { try { navigator.vibrate(ms); } catch (e) {} } }
+
+  // ---- contest ----
+  var contest = { seed: null, seedToken: null, code: null, status: "idle", startMs: 0 };
+  var snapshot = [], snapCount = 0, snapFirst = 0, snapLast = 0, lastSnapAt = -1, snapGap = 500;
+  function recordInput(x, y, type) {
+    if (S.screen !== "playing") return;
+    var t = Math.round(elapsed * 1000);
+    snapCount++;
+    if (snapCount === 1) snapFirst = t;
+    snapLast = t;
+    if (t - lastSnapAt >= snapGap && snapshot.length < 60) {
+      lastSnapAt = t;
+      snapGap = 400 + Math.random() * 600;
+      snapshot.push({ t: t, x: L.clamp(x / WW, 0, 1), y: L.clamp(y / WH, 0, 1), type: type || "tap" });
+    }
+  }
+  function fetchWithTimeout(url, opts, ms) {
+    return new Promise(function (resolve, reject) {
+      var done = false;
+      var timer = setTimeout(function () { if (!done) { done = true; reject(new Error("timeout")); } }, ms);
+      fetch(url, opts).then(function (r) {
+        if (done) return; done = true; clearTimeout(timer); resolve(r);
+      }, function (e) { if (!done) { done = true; clearTimeout(timer); reject(e); } });
+    });
+  }
+  function contestSeed() {
+    contest = { seed: null, seedToken: null, code: null, status: "seeding", startMs: performance.now() };
+    snapshot = []; snapCount = 0; snapFirst = 0; snapLast = 0; lastSnapAt = -1; snapGap = 500;
+    if (typeof fetch === "undefined") { contest.status = "unavailable"; return; }
+    fetchWithTimeout("https://contest-verify.raymartin361.deno.net/seed", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ day: L.DAY })
+    }, 3000).then(function (r) {
+      if (r.status === 429) {
+        return r.json().catch(function () { return {}; }).then(function (j) {
+          var wait = Math.min(35, Math.max(1, (j && j.retryAfter) || 5));
+          return new Promise(function (res) { setTimeout(res, wait * 1000); }).then(function () {
+            return fetchWithTimeout("https://contest-verify.raymartin361.deno.net/seed", {
+              method: "POST", headers: { "content-type": "application/json" },
+              body: JSON.stringify({ day: L.DAY })
+            }, 3000);
+          });
+        });
+      }
+      return r;
+    }).then(function (r) { return r.json(); }).then(function (j) {
+      if (j && j.ok && j.seedToken) {
+        contest.seed = j.seed; contest.seedToken = j.seedToken; contest.status = "seeded";
+        rng = L.makeRng(j.seed);
+      } else contest.status = "unavailable";
+    }).catch(function () { contest.status = "unavailable"; });
+  }
+  function contestCode() {
+    if (!contest.seedToken) { contest.status = "unavailable"; return; }
+    contest.status = "coding";
+    var samples = snapshot.slice();
+    if (samples.length > 30) {
+      var picked = [];
+      for (var i = 0; i < 30; i++) picked.push(samples[Math.floor(i * samples.length / 30)]);
+      samples = picked;
+    }
+    var payload = { day: L.DAY, score: S.score, cap: L.CAP,
+      seedToken: contest.seedToken, seed: contest.seed,
+      durationMs: Math.round(performance.now() - contest.startMs),
+      inputSnapshot: { samples: samples, count: snapCount, firstMs: snapFirst, lastMs: snapLast } };
+    function attempt() {
+      return fetchWithTimeout("https://contest-verify.raymartin361.deno.net/code", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload)
+      }, 4000);
+    }
+    attempt().then(function (r) {
+      if (r.status === 429) {
+        return r.json().catch(function () { return {}; }).then(function (j) {
+          var wait = Math.min(35, Math.max(1, (j && j.retryAfter) || 5));
+          contest.status = "waiting";
+          return new Promise(function (res) { setTimeout(res, wait * 1000); }).then(attempt);
+        });
+      }
+      return r;
+    }).then(function (r) { return r.json(); }).then(function (j) {
+      if (j && j.ok && j.code) { contest.code = j.code; contest.status = "coded"; }
+      else contest.status = "unavailable";
+    }).catch(function () { contest.status = "unavailable"; });
+  }
+
+  // ---- state ----
+  var S = L.makeState();
+  try { S.best = parseInt(localStorage.getItem("neon_domino_best") || "0", 10) || 0; } catch (e) {}
+  var slots = [], particles = [], floaters = [], stars = [];
+  var cols = 7, wavePos = -1, waveTimer = 0, pauseTimer = 0, elapsed = 0, overAt = 0;
+  var rng = L.makeRng((Math.random() * 1e9) | 0);
+  var autoTimer = 0, sharedMsg = "";
+  for (var i = 0; i < 80; i++) stars.push({ x: Math.random(), y: Math.random(), s: 1 + Math.random() * 2, ph: Math.random() * 6.28 });
+
+  function layoutSlots() {
+    cols = L.colsFor(WW);
+    for (var i = 0; i < slots.length; i++) {
+      slots[i].x = L.slotX(slots[i].col, cols, WW);
+      slots[i].y = L.ROW_Y[slots[i].row];
+    }
+  }
+  function newBoard(first) {
+    slots = [];
+    cols = L.colsFor(WW);
+    for (var row = 0; row < 3; row++) {
+      for (var col = 0; col < cols; col++) {
+        var kind = L.kindForRoll(rng());
+        slots.push({ row: row, col: col, kind: kind, state: "waiting",
+          x: L.slotX(col, cols, WW), y: L.ROW_Y[row],
+          colr: L.COLORS[(row * cols + col) % L.COLORS.length],
+          fall: 0, pop: first ? 1 : 0, pips: 1 + ((rng() * 6) | 0) });
+      }
+    }
+    // guarantee a fair board: at least 4 fixables, never fixable at wave start
+    var fix = slots.filter(function (s) { return L.isFixable(s.kind); }).length;
+    var guard = 0;
+    while (fix < 4 && guard++ < 40) {
+      var s = slots[2 + ((rng() * (slots.length - 2)) | 0)];
+      if (!L.isFixable(s.kind)) { s.kind = "gap"; fix++; }
+    }
+    slots.sort(function (a, b) { return L.orderIndex(a.row, a.col, cols) - L.orderIndex(b.row, b.col, cols); });
+    if (L.isFixable(slots[0].kind)) slots[0].kind = "standing";
+    if (L.isFixable(slots[1].kind)) slots[1].kind = "standing";
+    wavePos = -1; waveTimer = 0.55; pauseTimer = 0;
+    S.boards++;
+  }
+  function reset() {
+    var best = S.best;
+    S = L.makeState(); S.best = best; S.screen = "playing";
+    particles = []; floaters = []; elapsed = 0; sharedMsg = "";
+    contestSeed();
+    newBoard(true);
+  }
+  function burst(x, y, color, n, spd) {
+    for (var i = 0; i < n; i++) {
+      var a = Math.random() * 6.283, v = (0.3 + Math.random() * 0.7) * (spd || 220);
+      particles.push({ x: x, y: y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 70,
+        life: 0.55 + Math.random() * 0.4, age: 0, color: color, r: 2 + Math.random() * 3.5 });
+    }
+  }
+  function floater(x, y, text, color, big) {
+    floaters.push({ x: x, y: y, text: text, color: color, age: 0, big: !!big });
+  }
+  function award(slot, label) {
+    var golden = slot.kind === "golden";
+    var pts = L.scorePoints(L.POINTS, S.combo, golden);
+    S.score += pts;
+    if (golden) S.golden++;
+    S.chain++;
+    var nc = L.comboForChain(S.chain);
+    if (nc > S.combo) { S.combo = nc; floater(WW / 2, 150, "COMBO x" + S.combo + "!", "#ffd94d", true); }
+    floater(slot.x, slot.y - 74, "+" + pts + (golden ? " ★" : ""), golden ? "#ffd94d" : "#bffcff", golden);
+    floater(slot.x, slot.y - 48, label, "#8dff9a", false);
+    burst(slot.x, slot.y - 30, golden ? "#ffd94d" : slot.colr, golden ? 36 : 18, 240);
+    tone(golden ? 920 : 540 + S.combo * 60, 0.15, "triangle", 0.12, golden ? 1400 : 840);
+    buzz(golden ? 35 : 12);
+  }
+  function fixSlot(slot) {
+    if (slot.state !== "waiting" || !L.isFixable(slot.kind)) return false;
+    if (slot.kind === "cracked") {
+      slot.kind = "cleared"; S.removed++;
+      award(slot, "YANKED!");
+    } else {
+      var wasGolden = slot.kind === "golden";
+      S.placed++;
+      award(slot, wasGolden ? "GOLDEN!" : "PLACED!");
+      slot.kind = wasGolden ? "goldenPlaced" : "placed";
+    }
+    slot.pop = 0.4;
+    return true;
+  }
+  function breakChain(slot, label) {
+    S.hits++; S.breaks++; S.hearts--;
+    S.chain = 0; S.combo = 1;
+    floater(slot.x, slot.y - 84, label + " -1 ♥", "#ff5d7a", true);
+    burst(slot.x, slot.y - 30, "#ff5d7a", 26, 300);
+    tone(220, 0.4, "sawtooth", 0.1, 60);
+    buzz(90);
+    pauseTimer = 0.85;
+    if (S.hearts <= 0) endGame();
+  }
+  function endGame() {
+    if (S.screen !== "playing") return;
+    var bonus = L.flawlessBonus(S.hits, S.placed + S.removed);
+    S.flawless = bonus > 0;
+    S.score += bonus;
+    S.screen = "over";
+    overAt = performance.now();
+    if (S.score > S.best) {
+      S.best = S.score;
+      try { localStorage.setItem("neon_domino_best", String(S.best)); } catch (e) {}
+    }
+    tone(660, 0.25, "triangle", 0.12);
+    setTimeout(function () { tone(880, 0.3, "triangle", 0.12); }, 160);
+    contestCode();
+  }
+  function shareText() {
+    return "I scored " + S.score + " on Day 93 Neon Domino — beat me: https://raymartin361.github.io/daily-games/neon-domino/" +
+      (contest.code ? " Contest code: " + contest.code : "");
+  }
+  function doShare() {
+    var text = shareText();
+    if (navigator.share) {
+      navigator.share({ title: "Day 93: Neon Domino", text: text }).then(function () {
+        sharedMsg = "Shared!";
+      }).catch(function () {});
+    } else if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () { sharedMsg = "Copied to clipboard!"; })
+        .catch(function () { sharedMsg = "Copy failed — screenshot it!"; });
+    } else sharedMsg = "Screenshot your score!";
+  }
+  // share + again button rects (world coords)
+  function shareRect() { return { x: WW / 2 - 196, y: 548, w: 184, h: 56 }; }
+  function againRect() { return { x: WW / 2 + 12, y: 548, w: 184, h: 56 }; }
+
+  // ---- input ----
+  function toWorld(cx, cy) { return { x: (cx - offX) / scale, y: (cy - offY) / scale }; }
+  function pointerDown(cx, cy) {
+    audio();
+    var p = toWorld(cx, cy);
+    if (S.screen === "title") { reset(); return; }
+    if (S.screen === "over") {
+      var sr = shareRect(), ar = againRect();
+      if (p.x >= sr.x && p.x <= sr.x + sr.w && p.y >= sr.y && p.y <= sr.y + sr.h) { doShare(); return; }
+      if (performance.now() - overAt > 700) reset();
+      return;
+    }
+    recordInput(p.x, p.y, "tap");
+    // nearest fixable slot within tap radius
+    var bestSlot = null, bestD = 52;
+    for (var i = 0; i < slots.length; i++) {
+      var s = slots[i];
+      if (s.state !== "waiting" || !L.isFixable(s.kind)) continue;
+      var d = Math.hypot(s.x - p.x, (s.y - 34) - p.y);
+      if (d < bestD) { bestD = d; bestSlot = s; }
+    }
+    if (bestSlot) fixSlot(bestSlot);
+    else { burst(p.x, p.y, "rgba(160,170,220,0.8)", 5, 90); clack(0); }
+  }
+  canvas.addEventListener("pointerdown", function (e) { pointerDown(e.clientX, e.clientY); });
+  window.addEventListener("keydown", function (e) {
+    var k = e.key.toLowerCase();
+    if (k === "m") muted = !muted;
+    if ((e.key === " " || e.key === "Enter") && S.screen !== "playing") pointerDown(VW / 2, VH / 2);
+    if (e.key === " ") e.preventDefault();
+  });
+
+  // ---- update ----
+  function update(dt) {
+    var i, p;
+    for (i = particles.length - 1; i >= 0; i--) {
+      p = particles[i]; p.age += dt;
+      p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 460 * dt;
+      if (p.age >= p.life) particles.splice(i, 1);
+    }
+    for (i = floaters.length - 1; i >= 0; i--) {
+      floaters[i].age += dt; floaters[i].y -= 46 * dt;
+      if (floaters[i].age > 1.05) floaters.splice(i, 1);
+    }
+    for (i = 0; i < slots.length; i++) {
+      slots[i].pop = Math.min(1, slots[i].pop + dt * 3.2);
+      if (slots[i].state === "fallen") slots[i].fall = Math.min(1, slots[i].fall + dt * 5);
+    }
+    if (S.screen !== "playing") return;
+    elapsed += dt;
+    S.timeLeft = L.timeLeftAt(elapsed);
+    if (S.timeLeft <= 0) { endGame(); return; }
+
+    if (AUTO) {
+      autoTimer -= dt;
+      if (autoTimer <= 0) {
+        autoTimer = 0.34;
+        // fix the most urgent fixable slot ahead of the wave
+        for (i = wavePos + 1; i < slots.length; i++) {
+          if (slots[i].state === "waiting" && L.isFixable(slots[i].kind)) {
+            recordInput(slots[i].x, slots[i].y - 34, "tap");
+            fixSlot(slots[i]);
+            break;
+          }
+        }
+      }
+    }
+    if (pauseTimer > 0) { pauseTimer -= dt; return; }
+    waveTimer -= dt;
+    if (waveTimer > 0) return;
+    waveTimer = L.waveIntervalAt(elapsed);
+    wavePos++;
+    if (wavePos >= slots.length) {
+      floater(WW / 2, 150, "BOARD CLEAR! 🎉", "#8dff9a", true);
+      tone(784, 0.2, "triangle", 0.12, 1180);
+      newBoard(false);
+      return;
+    }
+    var slot = slots[wavePos];
+    if (L.waveBreaks(slot.kind)) {
+      var wasCracked = slot.kind === "cracked";
+      slot.state = "fallen"; slot.fall = 0;
+      slot.kind = wasCracked ? "exploded" : "missed";
+      breakChain(slot, wasCracked ? "CRACKED BOOM!" : "CHAIN BROKE!");
+    } else {
+      slot.state = "fallen"; slot.fall = 0;
+      clack(wavePos % 8);
+      burst(slot.x, slot.y - 8, slot.colr, 4, 80);
+    }
+  }
+
+  // ---- draw ----
+  function rr(x, y, w, h, r) {
+    r = Math.max(0, Math.min(r, w / 2, h / 2));
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+  function text(str, x, y, size, color, align, weight) {
+    ctx.font = (weight || 800) + " " + size + "px 'Segoe UI',system-ui,sans-serif";
+    ctx.textAlign = align || "center";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = color;
+    ctx.fillText(str, x, y);
+  }
+  function drawDomino(s) {
+    var dir = s.row % 2 === 1 ? -1 : 1;
+    // shelf
+    ctx.fillStyle = "rgba(30,36,84,0.9)";
+    rr(s.x - 30, s.y + 2, 60, 10, 5); ctx.fill();
+    ctx.fillStyle = "#6cf0ff";
+    ctx.globalAlpha = 0.5;
+    ctx.fillRect(s.x - 30, s.y + 2, 60, 2);
+    ctx.globalAlpha = 1;
+    if (s.kind === "cleared") {
+      text("✓", s.x, s.y - 26, 26, "#8dff9a");
+      return;
+    }
+    var isGap = s.kind === "gap" || s.kind === "golden";
+    if (isGap && s.state === "waiting") {
+      var pulse = 0.55 + 0.35 * Math.sin(elapsed * 6 + s.col);
+      ctx.save();
+      ctx.globalAlpha = pulse;
+      ctx.strokeStyle = s.kind === "golden" ? "#ffd94d" : "#6cf0ff";
+      ctx.lineWidth = 3;
+      ctx.setLineDash([7, 6]);
+      rr(s.x - 19, s.y - 78, 38, 78, 8); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+      text(s.kind === "golden" ? "★" : "+", s.x, s.y - 40, 30,
+        s.kind === "golden" ? "#ffd94d" : "#6cf0ff");
+      text("TAP!", s.x, s.y - 94, 14, s.kind === "golden" ? "#ffd94d" : "#9fd8ff");
+      return;
+    }
+    if (s.kind === "missed" || s.kind === "exploded") {
+      text("✕", s.x, s.y - 30, 34, "#ff5d7a");
+      return;
+    }
+    // standing / placed / cracked domino, rotating as it falls
+    ctx.save();
+    ctx.translate(s.x, s.y);
+    var ang = (s.state === "fallen" ? s.fall * 1.35 : 0) * dir;
+    ctx.rotate(ang);
+    var sc = 0.6 + 0.4 * s.pop;
+    ctx.scale(sc, sc);
+    var cracked = s.kind === "cracked";
+    var golden = s.kind === "goldenPlaced";
+    var body = cracked ? "#3d3d4a" : golden ? "#ffd94d" : s.colr;
+    ctx.shadowColor = cracked ? "#ff5d7a" : body;
+    ctx.shadowBlur = golden ? 24 : cracked ? 14 : 10;
+    ctx.fillStyle = body;
+    rr(-19, -78, 38, 78, 8); ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = "rgba(255,255,255,0.85)"; ctx.lineWidth = 2;
+    rr(-19, -78, 38, 78, 8); ctx.stroke();
+    ctx.strokeStyle = "rgba(10,10,40,0.45)"; ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.moveTo(-15, -39); ctx.lineTo(15, -39); ctx.stroke();
+    // pips
+    ctx.fillStyle = cracked ? "#ff5d7a" : "rgba(12,12,44,0.8)";
+    var pipPos = [[0, -58], [-8, -20], [8, -20], [0, -20], [-8, -58], [8, -58]];
+    for (var i = 0; i < Math.min(s.pips, 6); i++) {
+      ctx.beginPath(); ctx.arc(pipPos[i][0], pipPos[i][1], 4, 0, 6.283); ctx.fill();
+    }
+    if (cracked) {
+      ctx.strokeStyle = "#ff3b57"; ctx.lineWidth = 3.5; ctx.lineCap = "round";
+      ctx.shadowColor = "#ff3b57"; ctx.shadowBlur = 7;
+      ctx.beginPath();
+      ctx.moveTo(-8, -76); ctx.lineTo(2, -54); ctx.lineTo(-9, -36); ctx.lineTo(1, -14); ctx.lineTo(-6, -2);
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+    }
+    if (golden) text("★", 0, -58, 20, "#fff3c4");
+    ctx.restore();
+    if (cracked && s.state === "waiting") {
+      text("CRACKED!", s.x, s.y - 94, 13, "#ff5d7a");
+    }
+  }
+  function drawScene() {
+    var g = ctx.createLinearGradient(0, 0, 0, WH);
+    g.addColorStop(0, "#141a4d"); g.addColorStop(0.55, "#0e1238"); g.addColorStop(1, "#0a0f2e");
+    ctx.fillStyle = g; ctx.fillRect(0, 0, WW, WH);
+    for (var i = 0; i < stars.length; i++) {
+      var st = stars[i];
+      ctx.globalAlpha = 0.35 + 0.3 * Math.sin(elapsed * 2 + st.ph);
+      ctx.fillStyle = "#cfe6ff";
+      ctx.beginPath(); ctx.arc(st.x * WW, L.HUD_H + st.y * (WH - L.HUD_H), st.s, 0, 6.283); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    // row direction arrows
+    for (var row = 0; row < 3; row++) {
+      var dir = row % 2 === 1 ? -1 : 1;
+      text(dir > 0 ? "wave >>>" : "<<< wave", dir > 0 ? 62 : WW - 62, L.ROW_Y[row] - 104, 14, "rgba(159,216,255,0.75)", "center", 700);
+    }
+    for (i = 0; i < slots.length; i++) drawDomino(slots[i]);
+    // wave head glow
+    if (S.screen === "playing" && wavePos >= 0 && wavePos < slots.length) {
+      var ws = slots[wavePos];
+      ctx.save();
+      ctx.globalAlpha = 0.55 + 0.3 * Math.sin(elapsed * 10);
+      ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.arc(ws.x, ws.y - 40, 30, 0, 6.283); ctx.stroke();
+      ctx.restore();
+    }
+    for (i = 0; i < particles.length; i++) {
+      var p = particles[i];
+      ctx.globalAlpha = Math.max(0, 1 - p.age / p.life);
+      ctx.fillStyle = p.color;
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, 6.283); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    for (i = 0; i < floaters.length; i++) {
+      var fl = floaters[i];
+      ctx.globalAlpha = Math.max(0, 1 - fl.age / 1.05);
+      ctx.shadowColor = "rgba(10,8,32,0.85)"; ctx.shadowBlur = 6;
+      text(fl.text, fl.x, fl.y, fl.big ? 30 : 22, fl.color);
+      ctx.shadowBlur = 0;
+    }
+    ctx.globalAlpha = 1;
+  }
+  function drawHUD() {
+    ctx.fillStyle = "rgba(10,12,44,0.94)";
+    ctx.fillRect(0, 0, WW, L.HUD_H);
+    text("SCORE", 66, 20, 13, "#a8c8ff");
+    text(String(S.score), 66, 48, 30, "#ffffff");
+    text("TIME", WW / 2, 20, 13, "#a8c8ff");
+    text(String(Math.ceil(S.timeLeft)), WW / 2, 48, 32, S.timeLeft <= 10 ? "#ff5d7a" : "#6cf0ff");
+    var hearts = "";
+    for (var i = 0; i < L.MAX_HEARTS; i++) hearts += i < S.hearts ? "♥" : "♡";
+    text(hearts, WW - 70, 30, 26, "#ff5d7a");
+    text("COMBO x" + S.combo, WW - 70, 58, 16, S.combo >= 4 ? "#ffd94d" : "#b18cff");
+    ctx.fillStyle = "rgba(255,255,255,0.14)";
+    ctx.fillRect(0, L.HUD_H - 5, WW, 5);
+    ctx.fillStyle = S.timeLeft <= 10 ? "#ff5d7a" : "#6cf0ff";
+    ctx.fillRect(0, L.HUD_H - 5, WW * (S.timeLeft / L.GAME_TIME), 5);
+  }
+  function drawTitle() {
+    drawScene();
+    ctx.fillStyle = "rgba(10,12,44,0.84)";
+    ctx.fillRect(0, L.HUD_H, WW, WH - L.HUD_H);
+    text("— NEON —", WW / 2, 196, 30, "#a8c8ff");
+    text("DOMINO", WW / 2, 252, 60, "#ffffff");
+    text("Day 93 · 60 seconds of domino rally!", WW / 2, 296, 18, "#dbe8ff", "center", 600);
+    text("🏆 $1 contest today — highest score wins!", WW / 2, 326, 17, "#ffd94d");
+    text("Tap glowing GAPS to place dominoes: 100 x combo", WW / 2, 366, 16, "#e8ecff", "center", 600);
+    text("Tap CRACKED dominoes to yank them out!", WW / 2, 394, 16, "#ff9a9a", "center", 600);
+    text("Golden gaps pay 5x · don't let the wave break!", WW / 2, 422, 16, "#ffd94d", "center", 600);
+    var pulse = 1 + Math.sin(elapsed * 4) * 0.04;
+    ctx.save(); ctx.translate(WW / 2, 500); ctx.scale(pulse, pulse);
+    ctx.fillStyle = "#2456d6"; rr(-140, -32, 280, 64, 32); ctx.fill();
+    text("▶  START THE RALLY", 0, 2, 23, "#ffffff");
+    ctx.restore();
+    if (S.best > 0) text("Best: " + S.best, WW / 2, 566, 18, "#a8c8ff", "center", 600);
+  }
+  function drawOver() {
+    drawScene();
+    ctx.fillStyle = "rgba(10,12,44,0.68)";
+    ctx.fillRect(0, L.HUD_H, WW, WH - L.HUD_H);
+    // score card
+    ctx.fillStyle = "rgba(20,26,77,0.96)";
+    rr(WW / 2 - 212, 128, 424, 452, 24); ctx.fill();
+    ctx.strokeStyle = "#6cf0ff"; ctx.lineWidth = 3;
+    rr(WW / 2 - 212, 128, 424, 452, 24); ctx.stroke();
+    text(S.hearts <= 0 ? "CHAIN COLLAPSED!" : "RALLY COMPLETE!", WW / 2, 172, 32, "#ffffff");
+    text("Day 93: Neon Domino", WW / 2, 210, 19, "#a8c8ff", "center", 600);
+    text("Score " + S.score, WW / 2, 262, 44, "#6cf0ff");
+    text("Placed: " + S.placed + "   Yanked: " + S.removed + "   ★ " + S.golden, WW / 2, 314, 19, "#e8ecff", "center", 600);
+    text("Breaks: " + S.breaks + "   Boards: " + S.boards, WW / 2, 346, 18, "#dbe8ff", "center", 600);
+    if (S.flawless) text("FLAWLESS +500 — chain never broke!", WW / 2, 380, 19, "#ffd94d");
+    text("Best: " + S.best, WW / 2, 412, 18, "#a8c8ff", "center", 600);
+    // contest code line
+    if (contest.code) {
+      text("🏆 Contest code:", WW / 2, 448, 17, "#ffd94d");
+      text(contest.code, WW / 2, 478, 21, "#ffffff");
+      text("Comment score + code to enter ($1!)", WW / 2, 508, 15, "#dbe8ff", "center", 600);
+    } else if (contest.status === "coding" || contest.status === "waiting" || contest.status === "seeding") {
+      text("🏆 Getting your contest code…", WW / 2, 462, 17, "#ffd94d");
+    } else {
+      text("🏆 Contest code unavailable this run", WW / 2, 462, 16, "#9aa4d8", "center", 600);
+      text("Play again for a fresh code", WW / 2, 490, 15, "#9aa4d8", "center", 600);
+    }
+    if (sharedMsg) text(sharedMsg, WW / 2, 532, 15, "#8dff9a", "center", 600);
+    var sr = shareRect(), ar = againRect();
+    ctx.fillStyle = "#1d9e75"; rr(sr.x, sr.y, sr.w, sr.h, 28); ctx.fill();
+    text("📣 SHARE", sr.x + sr.w / 2, sr.y + sr.h / 2 + 1, 22, "#ffffff");
+    ctx.fillStyle = "#2456d6"; rr(ar.x, ar.y, ar.w, ar.h, 28); ctx.fill();
+    text("↻ PLAY AGAIN", ar.x + ar.w / 2, ar.y + ar.h / 2 + 1, 22, "#ffffff");
+  }
+  function draw() {
+    var dpr = canvas._dpr || 1;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = "#0a0f2e";
+    ctx.fillRect(0, 0, VW, VH);
+    ctx.translate(offX, offY);
+    ctx.scale(scale, scale);
+    if (S.screen === "title") drawTitle();
+    else if (S.screen === "over") drawOver();
+    else drawScene();
+    drawHUD();
+  }
+  var last = performance.now();
+  function frame(now) {
+    var dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
+    last = now;
+    if (S.screen !== "playing") elapsed += dt;
+    update(dt);
+    draw();
+    requestAnimationFrame(frame);
+  }
+  // pretty title board
+  rng = L.makeRng(93);
+  newBoard(true);
+  S.boards = 0;
+  // pose: first slots fallen, a golden gap + cracked ahead
+  for (i = 0; i < Math.min(4, slots.length); i++) { slots[i].kind = "standing"; slots[i].state = "fallen"; slots[i].fall = 1; }
+  if (slots[5]) slots[5].kind = "golden";
+  if (slots[8]) slots[8].kind = "cracked";
+  if (slots[11]) slots[11].kind = "gap";
+  wavePos = 3;
+  resize();
+  if (AUTO) reset();
+  requestAnimationFrame(frame);
+
+  window.__game = {
+    state: function () {
+      var o = {}; for (var k in S) o[k] = S[k];
+      o.elapsed = elapsed;
+      o.wavePos = wavePos;
+      o.slotCount = slots.length;
+      o.world = { w: WW, h: WH };
+      o.contest = { status: contest.status, code: contest.code, hasSeed: !!contest.seedToken };
+      o.snapshotCount = snapCount;
+      return o;
+    },
+    slots: function () { return slots; },
+    start: reset,
+    fixSlot: fixSlot,
+    setChain: function (n) { S.chain = n; S.combo = L.comboForChain(n); },
+    setTimeLeft: function (t) { elapsed = L.GAME_TIME - t; S.timeLeft = t; },
+    world: function () { return { w: WW, h: WH }; },
+    shareRect: shareRect,
+    forceBoard: function (kinds) {
+      // test helper: set kinds by wave order, reset wave
+      for (var i = 0; i < slots.length && i < kinds.length; i++) {
+        slots[i].kind = kinds[i]; slots[i].state = "waiting"; slots[i].fall = 0;
+      }
+      wavePos = -1; waveTimer = 0.55; pauseTimer = 0;
+    }
+  };
+})();
+</script>
+</body>
+</html>
