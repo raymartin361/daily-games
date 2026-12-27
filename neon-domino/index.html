@@ -143,7 +143,17 @@ if (typeof window !== "undefined") window.DominoLogic = DominoLogic;
   function buzz(ms) { if (navigator.vibrate) { try { navigator.vibrate(ms); } catch (e) {} } }
 
   // ---- contest ----
-  var contest = { seed: null, seedToken: null, code: null, status: "idle", startMs: 0 };
+  // Robust flow (fixed Dec 27, 2026 after Ray hit fetching/retry on restart):
+  // seed fetched ONCE per page session and cached while unused; restarts reuse
+  // it (no refetch -> no self-inflicted 429). Single-flight seed fetch with
+  // bounded 429 wait-retry in background. Game over waits for seed if needed,
+  // then waits out the 30s rate window / 15s seed age with a countdown, calls
+  // /code once (+one 429 retry). Run-id guard: stale results never overwrite
+  // a newer run; restart is held only while a code fetch is finishing.
+  var CONTEST_URL = "https://contest-verify.raymartin361.deno.net";
+  var contest = { seed: null, seedToken: null, seedIssuedAt: 0, code: null,
+    status: "idle", startMs: 0, runId: 0, lastRequestAt: 0, waitUntil: 0,
+    seedPromise: null, seedTimer: null, codeRunId: -1, error: "" };
   var snapshot = [], snapCount = 0, snapFirst = 0, snapLast = 0, lastSnapAt = -1, snapGap = 500;
   function recordInput(x, y, type) {
     if (S.screen !== "playing") return;
@@ -166,65 +176,168 @@ if (typeof window !== "undefined") window.DominoLogic = DominoLogic;
       }, function (e) { if (!done) { done = true; clearTimeout(timer); reject(e); } });
     });
   }
-  function contestSeed() {
-    contest = { seed: null, seedToken: null, code: null, status: "seeding", startMs: performance.now() };
-    snapshot = []; snapCount = 0; snapFirst = 0; snapLast = 0; lastSnapAt = -1; snapGap = 500;
-    if (typeof fetch === "undefined") { contest.status = "unavailable"; return; }
-    fetchWithTimeout("https://contest-verify.raymartin361.deno.net/seed", {
+  function sleepMs(ms) { return new Promise(function (res) { setTimeout(res, Math.max(0, ms)); }); }
+  function contestPost(path, body) {
+    contest.lastRequestAt = performance.now();
+    return fetchWithTimeout(CONTEST_URL + path, {
       method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ day: L.DAY })
-    }, 3000).then(function (r) {
-      if (r.status === 429) {
-        return r.json().catch(function () { return {}; }).then(function (j) {
-          var wait = Math.min(35, Math.max(1, (j && j.retryAfter) || 5));
-          return new Promise(function (res) { setTimeout(res, wait * 1000); }).then(function () {
-            return fetchWithTimeout("https://contest-verify.raymartin361.deno.net/seed", {
-              method: "POST", headers: { "content-type": "application/json" },
-              body: JSON.stringify({ day: L.DAY })
-            }, 3000);
+      body: JSON.stringify(body)
+    }, 4000);
+  }
+  function retryAfterMs(j, fallbackSec) {
+    var sec = (j && Number(j.retryAfter)) || fallbackSec || 5;
+    return Math.min(40000, Math.max(1000, sec * 1000 + 250));
+  }
+  // Single-flight seed fetch. Resolves true if a usable seed is cached.
+  function ensureSeed() {
+    if (contest.seedToken) return Promise.resolve(true);
+    if (contest.seedPromise) return contest.seedPromise;
+    if (typeof fetch === "undefined") { contest.status = "unavailable"; return Promise.resolve(false); }
+    if (contest.status !== "coding" && contest.status !== "waiting") contest.status = "seeding";
+    var attempts = 0;
+    function attempt(isRetry) {
+      attempts++;
+      // respect our own 30s window before touching the server; retries after
+      // a 429 already waited retryAfter, so do not double-wait
+      var waitOwn = (!isRetry && contest.lastRequestAt) ? (contest.lastRequestAt + 30250 - performance.now()) : 0;
+      var pre = waitOwn > 0 ? (contest.waitUntil = performance.now() + waitOwn, sleepMs(waitOwn)) : Promise.resolve();
+      return pre.then(function () {
+        return contestPost("/seed", { day: L.DAY });
+      }).then(function (r) {
+        if (r.status === 429) {
+          return r.json().catch(function () { return {}; }).then(function (j) {
+            if (attempts >= 3) throw new Error("seed_rate_limited");
+            var w = retryAfterMs(j, 30);
+            contest.waitUntil = performance.now() + w;
+            return sleepMs(w).then(function () { return attempt(true); });
           });
+        }
+        return r.json().catch(function () { return {}; }).then(function (j) {
+          if (j && j.ok && j.seedToken) {
+            contest.seed = j.seed; contest.seedToken = j.seedToken;
+            contest.seedIssuedAt = performance.now(); contest.error = "";
+            if (contest.status === "seeding") contest.status = "seeded";
+            return true;
+          }
+          throw new Error((j && j.error) || "seed_failed");
         });
-      }
-      return r;
-    }).then(function (r) { return r.json(); }).then(function (j) {
-      if (j && j.ok && j.seedToken) {
-        contest.seed = j.seed; contest.seedToken = j.seedToken; contest.status = "seeded";
-        rng = L.makeRng(j.seed);
-      } else contest.status = "unavailable";
-    }).catch(function () { contest.status = "unavailable"; });
+      });
+    }
+    contest.seedPromise = attempt().then(function (ok) {
+      contest.seedPromise = null; return ok;
+    }, function (e) {
+      contest.seedPromise = null;
+      contest.error = String(e && e.message || e);
+      if (contest.status === "seeding") contest.status = "unavailable";
+      return false;
+    });
+    return contest.seedPromise;
+  }
+  function scheduleSeedPrefetch() {
+    if (contest.seedToken || contest.seedPromise || contest.seedTimer) return;
+    var delay = Math.max(0, (contest.lastRequestAt || 0) + 30250 - performance.now());
+    contest.seedTimer = setTimeout(function () {
+      contest.seedTimer = null; ensureSeed();
+    }, delay);
+  }
+  // Called on every run start. Never refetches while an unused seed is held.
+  function contestRunStart() {
+    contest.runId++;
+    contest.code = null; contest.error = ""; contest.waitUntil = 0;
+    contest.startMs = performance.now();
+    snapshot = []; snapCount = 0; snapFirst = 0; snapLast = 0; lastSnapAt = -1; snapGap = 500;
+    if (contest.seedToken) {
+      contest.status = "seeded";
+      // same cached seed, board varies per restart via runId mix
+      rng = L.makeRng((contest.seed ^ Math.imul(contest.runId, 2654435761)) >>> 0);
+    } else {
+      contest.status = contest.seedPromise ? "seeding" : "idle";
+      ensureSeed(); // background; game playable immediately either way
+    }
   }
   function contestCode() {
-    if (!contest.seedToken) { contest.status = "unavailable"; return; }
-    contest.status = "coding";
+    var runId = contest.runId;
+    if (contest.codeRunId === runId) return; // already fetching for this run
+    contest.codeRunId = runId;
+    contest.status = "coding"; contest.error = "";
+    var score = S.score;
     var samples = snapshot.slice();
     if (samples.length > 30) {
       var picked = [];
       for (var i = 0; i < 30; i++) picked.push(samples[Math.floor(i * samples.length / 30)]);
       samples = picked;
     }
-    var payload = { day: L.DAY, score: S.score, cap: L.CAP,
-      seedToken: contest.seedToken, seed: contest.seed,
-      durationMs: Math.round(performance.now() - contest.startMs),
-      inputSnapshot: { samples: samples, count: snapCount, firstMs: snapFirst, lastMs: snapLast } };
-    function attempt() {
-      return fetchWithTimeout("https://contest-verify.raymartin361.deno.net/code", {
-        method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify(payload)
-      }, 4000);
+    var snap = { samples: samples, count: snapCount, firstMs: snapFirst, lastMs: snapLast };
+    var startMs = contest.startMs;
+    function stale() { return runId !== contest.runId; }
+    function finish(ok, code, err) {
+      if (contest.codeRunId === runId) contest.codeRunId = -1;
+      contest.waitUntil = 0;
+      if (stale()) return; // never overwrite a newer run
+      if (ok) { contest.code = code; contest.status = "coded"; }
+      else { contest.status = "unavailable"; contest.error = err || ""; }
     }
-    attempt().then(function (r) {
-      if (r.status === 429) {
-        return r.json().catch(function () { return {}; }).then(function (j) {
-          var wait = Math.min(35, Math.max(1, (j && j.retryAfter) || 5));
-          contest.status = "waiting";
-          return new Promise(function (res) { setTimeout(res, wait * 1000); }).then(attempt);
-        });
+    // wait for seed (bounded), then for rate window + seed age + min duration
+    var seedWait = contest.seedToken ? Promise.resolve(true)
+      : Promise.race([ensureSeed(), sleepMs(50000).then(function () { return !!contest.seedToken; })]);
+    seedWait.then(function (hasSeed) {
+      if (!hasSeed || !contest.seedToken) { finish(false, null, "no_seed"); scheduleSeedPrefetch(); return null; }
+      var earliest = Math.max(
+        contest.lastRequestAt + 30250,
+        contest.seedIssuedAt + 15250,
+        startMs + 15250);
+      var wait = earliest - performance.now();
+      if (wait > 0) {
+        contest.status = "waiting"; contest.waitUntil = performance.now() + wait;
+        return sleepMs(wait);
       }
-      return r;
-    }).then(function (r) { return r.json(); }).then(function (j) {
-      if (j && j.ok && j.code) { contest.code = j.code; contest.status = "coded"; }
-      else contest.status = "unavailable";
-    }).catch(function () { contest.status = "unavailable"; });
+      return null;
+    }).then(function (v) {
+      if (v === null && contest.codeRunId !== runId) return null; // finished above
+      if (!contest.seedToken) return null;
+      contest.status = "coding"; contest.waitUntil = 0;
+      var payload = { day: L.DAY, score: score, cap: L.CAP,
+        seedToken: contest.seedToken, seed: contest.seed,
+        durationMs: Math.max(15000, Math.round(performance.now() - startMs)),
+        inputSnapshot: snap };
+      function attempt() { return contestPost("/code", payload); }
+      return attempt().then(function (r) {
+        if (r.status === 429) {
+          return r.json().catch(function () { return {}; }).then(function (j) {
+            var w = retryAfterMs(j, 30);
+            if (!stale()) { contest.status = "waiting"; contest.waitUntil = performance.now() + w; }
+            return sleepMs(w).then(function () {
+              if (!stale()) { contest.status = "coding"; contest.waitUntil = 0; }
+              return attempt();
+            });
+          });
+        }
+        return r;
+      }).then(function (r) { return r.json().catch(function () { return {}; }); })
+      .then(function (j) {
+        // seed is single-use once server accepted/rejected the code call;
+        // clear it unless rejection was purely rate-limit (handled above)
+        if (j && j.ok && j.code) {
+          contest.seed = null; contest.seedToken = null; contest.seedIssuedAt = 0;
+          finish(true, j.code);
+        } else {
+          var err = (j && j.error) || "code_failed";
+          if (err !== "rate_limited") { contest.seed = null; contest.seedToken = null; contest.seedIssuedAt = 0; }
+          finish(false, null, err);
+        }
+        scheduleSeedPrefetch();
+      });
+    }).catch(function (e) {
+      finish(false, null, String(e && e.message || e));
+      scheduleSeedPrefetch();
+    });
+  }
+  function contestPending() {
+    return contest.codeRunId === contest.runId &&
+      (contest.status === "coding" || contest.status === "waiting");
+  }
+  function contestWaitSec() {
+    return Math.max(0, Math.ceil((contest.waitUntil - performance.now()) / 1000));
   }
 
   // ---- state ----
@@ -272,7 +385,7 @@ if (typeof window !== "undefined") window.DominoLogic = DominoLogic;
     var best = S.best;
     S = L.makeState(); S.best = best; S.screen = "playing";
     particles = []; floaters = []; elapsed = 0; sharedMsg = "";
-    contestSeed();
+    contestRunStart();
     newBoard(true);
   }
   function burst(x, y, color, n, spd) {
@@ -366,6 +479,7 @@ if (typeof window !== "undefined") window.DominoLogic = DominoLogic;
     if (S.screen === "over") {
       var sr = shareRect(), ar = againRect();
       if (p.x >= sr.x && p.x <= sr.x + sr.w && p.y >= sr.y && p.y <= sr.y + sr.h) { doShare(); return; }
+      if (contestPending()) { sharedMsg = "Getting contest code…"; return; }
       if (performance.now() - overAt > 700) reset();
       return;
     }
@@ -636,7 +750,9 @@ if (typeof window !== "undefined") window.DominoLogic = DominoLogic;
       text(contest.code, WW / 2, 478, 21, "#ffffff");
       text("Comment score + code to enter ($1!)", WW / 2, 508, 15, "#dbe8ff", "center", 600);
     } else if (contest.status === "coding" || contest.status === "waiting" || contest.status === "seeding") {
-      text("🏆 Getting your contest code…", WW / 2, 462, 17, "#ffd94d");
+      var wsec = contestWaitSec();
+      text(wsec > 0 ? "🏆 Contest code in " + wsec + "s…" : "🏆 Getting your contest code…", WW / 2, 462, 17, "#ffd94d");
+      text("Please wait — code appears here", WW / 2, 490, 15, "#dbe8ff", "center", 600);
     } else {
       text("🏆 Contest code unavailable this run", WW / 2, 462, 16, "#9aa4d8", "center", 600);
       text("Play again for a fresh code", WW / 2, 490, 15, "#9aa4d8", "center", 600);
@@ -690,7 +806,7 @@ if (typeof window !== "undefined") window.DominoLogic = DominoLogic;
       o.wavePos = wavePos;
       o.slotCount = slots.length;
       o.world = { w: WW, h: WH };
-      o.contest = { status: contest.status, code: contest.code, hasSeed: !!contest.seedToken };
+      o.contest = { status: contest.status, code: contest.code, hasSeed: !!contest.seedToken, runId: contest.runId, waitSec: contestWaitSec(), error: contest.error, pending: contestPending() };
       o.snapshotCount = snapCount;
       return o;
     },
