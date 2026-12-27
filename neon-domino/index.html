@@ -258,9 +258,18 @@ if (typeof window !== "undefined") window.DominoLogic = DominoLogic;
   function contestCode() {
     var runId = contest.runId;
     if (contest.codeRunId === runId) return; // already fetching for this run
+    var score = S.score;
+    var durationMs = Math.round(performance.now() - contest.startMs);
+    // Short/zero runs are not contest entries: no /code call, no countdown,
+    // exactly one status line. Seed stays cached for the next full run.
+    if (score <= 0 || durationMs < 15000 || snapCount < 5) {
+      contest.codeRunId = -1; contest.code = null;
+      contest.status = "tooshort"; contest.error = ""; contest.waitUntil = 0;
+      sharedMsg = "";
+      return;
+    }
     contest.codeRunId = runId;
     contest.status = "coding"; contest.error = "";
-    var score = S.score;
     var samples = snapshot.slice();
     if (samples.length > 30) {
       var picked = [];
@@ -298,7 +307,7 @@ if (typeof window !== "undefined") window.DominoLogic = DominoLogic;
       contest.status = "coding"; contest.waitUntil = 0;
       var payload = { day: L.DAY, score: score, cap: L.CAP,
         seedToken: contest.seedToken, seed: contest.seed,
-        durationMs: Math.max(15000, Math.round(performance.now() - startMs)),
+        durationMs: Math.round(performance.now() - startMs),
         inputSnapshot: snap };
       function attempt() { return contestPost("/code", payload); }
       return attempt().then(function (r) {
@@ -441,7 +450,7 @@ if (typeof window !== "undefined") window.DominoLogic = DominoLogic;
     var bonus = L.flawlessBonus(S.hits, S.placed + S.removed);
     S.flawless = bonus > 0;
     S.score += bonus;
-    S.screen = "over";
+    S.screen = "over"; sharedMsg = "";
     overAt = performance.now();
     if (S.score > S.best) {
       S.best = S.score;
@@ -479,7 +488,7 @@ if (typeof window !== "undefined") window.DominoLogic = DominoLogic;
     if (S.screen === "over") {
       var sr = shareRect(), ar = againRect();
       if (p.x >= sr.x && p.x <= sr.x + sr.w && p.y >= sr.y && p.y <= sr.y + sr.h) { doShare(); return; }
-      if (contestPending()) { sharedMsg = "Getting contest code…"; return; }
+      if (contestPending()) return; // countdown on card is the single status
       if (performance.now() - overAt > 700) reset();
       return;
     }
@@ -749,6 +758,9 @@ if (typeof window !== "undefined") window.DominoLogic = DominoLogic;
       text("🏆 Contest code:", WW / 2, 448, 17, "#ffd94d");
       text(contest.code, WW / 2, 478, 21, "#ffffff");
       text("Comment score + code to enter ($1!)", WW / 2, 508, 15, "#dbe8ff", "center", 600);
+    } else if (contest.status === "tooshort") {
+      text("🏆 Play a full run to get a contest code", WW / 2, 462, 16, "#ffd94d", "center", 600);
+      text("Score above 0 in a 15s+ run to enter", WW / 2, 490, 15, "#dbe8ff", "center", 600);
     } else if (contest.status === "coding" || contest.status === "waiting" || contest.status === "seeding") {
       var wsec = contestWaitSec();
       text(wsec > 0 ? "🏆 Contest code in " + wsec + "s…" : "🏆 Getting your contest code…", WW / 2, 462, 17, "#ffd94d");
@@ -796,6 +808,7 @@ if (typeof window !== "undefined") window.DominoLogic = DominoLogic;
   if (slots[11]) slots[11].kind = "gap";
   wavePos = 3;
   resize();
+  ensureSeed(); // fetch at page load so 30s window elapses during title+play
   if (AUTO) reset();
   requestAnimationFrame(frame);
 
