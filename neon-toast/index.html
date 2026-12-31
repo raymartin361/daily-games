@@ -1,0 +1,939 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Neon Toast — Day 97</title>
+<meta name="description" content="Neon Toast — 60 seconds of New Year's Eve cork-popping timing chaos! Tap POP when the pressure needle sweeps through the green zone for 100 x combo, dead-center is PERFECT (+50), every 6th pop is GOLDEN (5x). Miss the zone or let the bottle go flat and you lose a heart!">
+<script data-goatcounter="https://raymartin.goatcounter.com/count" async src="//gc.zgo.at/count.js"></script>
+<style>
+html,body{overflow:hidden;position:fixed;width:100%;overscroll-behavior:none}
+html,body{height:100%;margin:0;padding:0;background:#160a2e;touch-action:none;-webkit-user-select:none;user-select:none;font-family:'Segoe UI',system-ui,sans-serif}
+#c{position:fixed;inset:0;display:block;touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+/* Neon Toast — Day 97. 60-second New Year's Eve cork-popping timing.
+   A pressure needle sweeps back and forth across the gauge; tap
+   anywhere (or Space) to POP the cork. Needle inside the green zone
+   = 100 x combo; dead-center PERFECT zone adds +50 before combo.
+   Chain 4 pops raises combo x1->x5. Every 6th pop is a GOLDEN
+   bottle worth 5x. Popping outside the zone (fizzle) or letting the
+   fizz timer run out (flat bottle) costs 1 of 3 hearts and resets
+   combo. Flawless (no hearts lost) +500. Every accepted pop shares
+   a global 0.8s cooldown, so max pops = floor(60/0.8)+1 = 76, and
+   the perfect-play maximum (every pop PERFECT: 150 x combo, every
+   6th golden 5x) is exactly 84,000 + 500 flawless = 84,500.
+   Contest cap 85,000 (bound rounded up to the next 1000). M mutes.
+   $1 contest (Day 97): seed fetched once at page load and cached
+   across restarts, sparse input snapshot recorded, contest code
+   fetched once at game over and shown on the share card. Any failure
+   = contest unavailable, game unaffected. */
+if (typeof document !== "undefined") {
+  document.addEventListener("touchmove", function (e) { e.preventDefault(); }, { passive: false });
+}
+
+//LOGIC-START
+var ToastLogic = (function () {
+  var W = 480, H = 720, GAME_TIME = 60, MAX_HEARTS = 3, HUD_H = 76;
+  var POINTS = 100, PERFECT_BONUS = 50, FLAWLESS_BONUS = 500, DAY = 97, CAP = 85000;
+  var COOLDOWN = 0.8;                // global accepted-pop cooldown
+  var MAX_POPS = Math.floor(GAME_TIME / COOLDOWN) + 1;          // 76
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  function computeWorld(vw) {
+    var w = Math.round(vw * 0.92);
+    if (w < 480) w = 480;
+    if (w > 1120) w = 1120;
+    return { w: w, h: 720 };
+  }
+  // combo used by the NEXT pop, given pops already chained:
+  // pops 1-4 x1, 5-8 x2, 9-12 x3, 13-16 x4, 17+ x5
+  function comboForChain(chain) {
+    var c = 1 + Math.floor(chain / 4);
+    return c > 5 ? 5 : c;
+  }
+  function isGoldenPop(popNumber) { return popNumber > 0 && popNumber % 6 === 0; }
+  function scorePoints(combo, golden, perfect) {
+    return (POINTS + (perfect ? PERFECT_BONUS : 0)) * combo * (golden ? 5 : 1);
+  }
+  // points for pop number n (1-based) in an unbroken all-PERFECT chain
+  function popPoints(n) {
+    return scorePoints(comboForChain(n - 1), isGoldenPop(n), true);
+  }
+  function perfectPlayMax() {
+    var s = 0;
+    for (var n = 1; n <= MAX_POPS; n++) s += popPoints(n);
+    return s + FLAWLESS_BONUS;
+  }
+  function flawlessBonus(mistakes, popped) { return (mistakes === 0 && popped > 0) ? FLAWLESS_BONUS : 0; }
+  // needle sweep speed (full back-and-forth cycles/sec) ramps up
+  function needleSpeed(elapsed) { return clamp(0.42 + elapsed * (0.38 / 60), 0.42, 0.80); }
+  // triangle wave 0..1..0 for phase u in cycles
+  function needlePos(u) {
+    var f = u - Math.floor(u);
+    return f < 0.5 ? f * 2 : 2 - f * 2;
+  }
+  // green zone half-width shrinks as the party goes on
+  function zoneHalf(elapsed) { return clamp(0.145 - elapsed * (0.065 / 60), 0.08, 0.145); }
+  function perfectHalf(elapsed) { return clamp(0.038 - elapsed * (0.016 / 60), 0.022, 0.038); }
+  // fizz timer per bottle shrinks: 7s -> 4.5s
+  function fizzFor(elapsed) { return clamp(7 - elapsed * (2.5 / 60), 4.5, 7); }
+  function timeLeftAt(elapsed) { return Math.max(0, GAME_TIME - elapsed); }
+  // classify a pop: "perfect" | "hit" | "miss"
+  function judge(pos, center, elapsed) {
+    var d = Math.abs(pos - center);
+    if (d <= perfectHalf(elapsed)) return "perfect";
+    if (d <= zoneHalf(elapsed)) return "hit";
+    return "miss";
+  }
+  function makeZone(rng, elapsed) {
+    var half = zoneHalf(elapsed);
+    return clamp(0.16 + rng() * 0.68, half + 0.02, 1 - half - 0.02);
+  }
+  function makeState() {
+    return { screen: "title", score: 0, best: 0, combo: 1, chain: 0,
+      popped: 0, perfects: 0, golden: 0, mistakes: 0, hearts: MAX_HEARTS,
+      timeLeft: GAME_TIME, flawless: false };
+  }
+  // mulberry32 seeded rng (contest seed drives zone placement)
+  function makeRng(seed) {
+    var a = (seed >>> 0) || 123456789;
+    return function () {
+      a |= 0; a = a + 0x6D2B79F5 | 0;
+      var t = Math.imul(a ^ a >>> 15, 1 | a);
+      t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+      return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
+  }
+  return { W: W, H: H, GAME_TIME: GAME_TIME, MAX_HEARTS: MAX_HEARTS, HUD_H: HUD_H,
+    POINTS: POINTS, PERFECT_BONUS: PERFECT_BONUS, FLAWLESS_BONUS: FLAWLESS_BONUS,
+    DAY: DAY, CAP: CAP, COOLDOWN: COOLDOWN, MAX_POPS: MAX_POPS,
+    clamp: clamp, computeWorld: computeWorld, comboForChain: comboForChain,
+    isGoldenPop: isGoldenPop, scorePoints: scorePoints, popPoints: popPoints,
+    perfectPlayMax: perfectPlayMax, flawlessBonus: flawlessBonus,
+    needleSpeed: needleSpeed, needlePos: needlePos, zoneHalf: zoneHalf,
+    perfectHalf: perfectHalf, fizzFor: fizzFor, timeLeftAt: timeLeftAt,
+    judge: judge, makeZone: makeZone, makeState: makeState, makeRng: makeRng };
+})();
+if (typeof window !== "undefined") window.ToastLogic = ToastLogic;
+//LOGIC-END
+
+(function () {
+  var L = ToastLogic;
+  var canvas = document.getElementById("c");
+  var ctx = canvas.getContext("2d");
+  var VW = 480, VH = 720, scale = 1, offX = 0, offY = 0;
+  var WW = 480, WH = 720;
+  var AUTO = /[?&]auto=1/.test(location.search);
+  function resize() {
+    var dpr = Math.min(window.devicePixelRatio || 1, 3);
+    VW = window.innerWidth; VH = window.innerHeight;
+    canvas.width = Math.round(VW * dpr);
+    canvas.height = Math.round(VH * dpr);
+    canvas.style.width = VW + "px";
+    canvas.style.height = VH + "px";
+    var world = L.computeWorld(VW);
+    WW = world.w; WH = world.h;
+    scale = Math.min(VW / WW, VH / WH);
+    offX = (VW - WW * scale) / 2;
+    offY = (VH - WH * scale) / 2;
+    canvas._dpr = dpr;
+  }
+  window.addEventListener("resize", resize);
+  window.addEventListener("orientationchange", resize);
+
+  // ---- audio ----
+  var AC = null, muted = false;
+  function audio() {
+    if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
+    if (AC && AC.state === "suspended") AC.resume();
+    return AC;
+  }
+  function tone(freq, dur, type, vol, slide) {
+    if (muted) return;
+    var ac = audio(); if (!ac) return;
+    var o = ac.createOscillator(), g = ac.createGain();
+    o.type = type || "sine"; o.frequency.value = freq;
+    if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(30, slide), ac.currentTime + dur);
+    g.gain.setValueAtTime(vol || 0.12, ac.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + dur);
+    o.connect(g); g.connect(ac.destination);
+    o.start(); o.stop(ac.currentTime + dur);
+  }
+  function buzz(ms) { if (navigator.vibrate) { try { navigator.vibrate(ms); } catch (e) {} } }
+
+  // ---- state (before contest block: recordInput/contestCode use it) ----
+  var S = L.makeState();
+  try { S.best = parseInt(localStorage.getItem("neon_toast_best") || "0", 10) || 0; } catch (e) {}
+  var particles = [], floaters = [], stars = [], confetti = [];
+  var elapsed = 0, overAt = 0, shake = 0, sharedMsg = "";
+  var rng = L.makeRng((Math.random() * 1e9) | 0);
+  var zoneCenter = 0.5, needlePhase = 0, roundT = 0;
+  var fizz = 7, fizzMax = 7;
+  var cooldownLeft = 0;              // accepted-pop cooldown
+  var cork = null;                   // {x,y,vx,vy,rot,t} flying cork
+  var spray = null;                  // {golden, perfect, t} champagne spray
+  var bottleHue = 0;
+  var lastJudge = "", judgeT = 0;
+  for (var i = 0; i < 60; i++) stars.push({ x: Math.random(), y: Math.random(), s: 1 + Math.random() * 2, ph: Math.random() * 6.28 });
+  var CONF_COLORS = ["#ffd94d", "#ff8cd1", "#6cf0ff", "#8dff9a", "#b18cff"];
+  for (var ci = 0; ci < 36; ci++) confetti.push({ x: Math.random(), y: Math.random(), vy: 0.02 + Math.random() * 0.05, ph: Math.random() * 6.28, c: CONF_COLORS[ci % CONF_COLORS.length] });
+
+  // ---- contest ----
+  // Robust flow (fixed Dec 27, 2026 after Ray hit fetching/retry on restart):
+  // seed fetched ONCE per page session and cached while unused; restarts reuse
+  // it (no refetch -> no self-inflicted 429). Single-flight seed fetch with
+  // bounded 429 wait-retry in background. Game over waits for seed if needed,
+  // then waits out the 30s rate window / 15s seed age with a countdown, calls
+  // /code once (+one 429 retry). Run-id guard: stale results never overwrite
+  // a newer run; restart is held only while a code fetch is finishing.
+  var CONTEST_URL = "https://contest-verify.raymartin361.deno.net";
+  var contest = { seed: null, seedToken: null, seedIssuedAt: 0, code: null,
+    status: "idle", startMs: 0, runId: 0, lastRequestAt: 0, waitUntil: 0,
+    seedPromise: null, seedTimer: null, codeRunId: -1, error: "" };
+  var snapshot = [], snapCount = 0, snapFirst = 0, snapLast = 0, lastSnapAt = -1, snapGap = 500;
+  function recordInput(x, y, type) {
+    if (S.screen !== "playing") return;
+    var t = Math.round(elapsed * 1000);
+    snapCount++;
+    if (snapCount === 1) snapFirst = t;
+    snapLast = t;
+    if (t - lastSnapAt >= snapGap && snapshot.length < 60) {
+      lastSnapAt = t;
+      snapGap = 400 + Math.random() * 600;
+      snapshot.push({ t: t, x: L.clamp(x / WW, 0, 1), y: L.clamp(y / WH, 0, 1), type: type || "tap" });
+    }
+  }
+  function fetchWithTimeout(url, opts, ms) {
+    return new Promise(function (resolve, reject) {
+      var done = false;
+      var timer = setTimeout(function () { if (!done) { done = true; reject(new Error("timeout")); } }, ms);
+      fetch(url, opts).then(function (r) {
+        if (done) return; done = true; clearTimeout(timer); resolve(r);
+      }, function (e) { if (!done) { done = true; clearTimeout(timer); reject(e); } });
+    });
+  }
+  function sleepMs(ms) { return new Promise(function (res) { setTimeout(res, Math.max(0, ms)); }); }
+  function contestPost(path, body) {
+    contest.lastRequestAt = performance.now();
+    return fetchWithTimeout(CONTEST_URL + path, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify(body)
+    }, 4000);
+  }
+  function retryAfterMs(j, fallbackSec) {
+    var sec = (j && Number(j.retryAfter)) || fallbackSec || 5;
+    return Math.min(40000, Math.max(1000, sec * 1000 + 250));
+  }
+  // Single-flight seed fetch. Resolves true if a usable seed is cached.
+  function ensureSeed() {
+    if (contest.seedToken) return Promise.resolve(true);
+    if (contest.seedPromise) return contest.seedPromise;
+    if (typeof fetch === "undefined") { contest.status = "unavailable"; return Promise.resolve(false); }
+    if (contest.status !== "coding" && contest.status !== "waiting") contest.status = "seeding";
+    var attempts = 0;
+    function attempt(isRetry) {
+      attempts++;
+      // respect our own 30s window before touching the server; retries after
+      // a 429 already waited retryAfter, so do not double-wait
+      var waitOwn = (!isRetry && contest.lastRequestAt) ? (contest.lastRequestAt + 30250 - performance.now()) : 0;
+      var pre = waitOwn > 0 ? (contest.waitUntil = performance.now() + waitOwn, sleepMs(waitOwn)) : Promise.resolve();
+      return pre.then(function () {
+        return contestPost("/seed", { day: L.DAY });
+      }).then(function (r) {
+        if (r.status === 429) {
+          return r.json().catch(function () { return {}; }).then(function (j) {
+            if (attempts >= 3) throw new Error("seed_rate_limited");
+            var w = retryAfterMs(j, 30);
+            contest.waitUntil = performance.now() + w;
+            return sleepMs(w).then(function () { return attempt(true); });
+          });
+        }
+        return r.json().catch(function () { return {}; }).then(function (j) {
+          if (j && j.ok && j.seedToken) {
+            contest.seed = j.seed; contest.seedToken = j.seedToken;
+            contest.seedIssuedAt = performance.now(); contest.error = "";
+            if (contest.status === "seeding") contest.status = "seeded";
+            return true;
+          }
+          throw new Error((j && j.error) || "seed_failed");
+        });
+      });
+    }
+    contest.seedPromise = attempt().then(function (ok) {
+      contest.seedPromise = null; return ok;
+    }, function (e) {
+      contest.seedPromise = null;
+      contest.error = String(e && e.message || e);
+      if (contest.status === "seeding") contest.status = "unavailable";
+      return false;
+    });
+    return contest.seedPromise;
+  }
+  function scheduleSeedPrefetch() {
+    if (contest.seedToken || contest.seedPromise || contest.seedTimer) return;
+    var delay = Math.max(0, (contest.lastRequestAt || 0) + 30250 - performance.now());
+    contest.seedTimer = setTimeout(function () {
+      contest.seedTimer = null; ensureSeed();
+    }, delay);
+  }
+  // Called on every run start. Never refetches while an unused seed is held.
+  function contestRunStart() {
+    contest.runId++;
+    contest.code = null; contest.error = ""; contest.waitUntil = 0;
+    contest.startMs = performance.now();
+    snapshot = []; snapCount = 0; snapFirst = 0; snapLast = 0; lastSnapAt = -1; snapGap = 500;
+    if (contest.seedToken) {
+      contest.status = "seeded";
+      // same cached seed, spawns vary per restart via runId mix
+      rng = L.makeRng((contest.seed ^ Math.imul(contest.runId, 2654435761)) >>> 0);
+    } else {
+      contest.status = contest.seedPromise ? "seeding" : "idle";
+      ensureSeed(); // background; game playable immediately either way
+    }
+  }
+  function contestCode() {
+    var runId = contest.runId;
+    if (contest.codeRunId === runId) return; // already fetching for this run
+    var score = S.score;
+    var durationMs = Math.round(performance.now() - contest.startMs);
+    // Short/zero runs are not contest entries: no /code call, no countdown,
+    // exactly one status line. Seed stays cached for the next full run.
+    if (score <= 0 || durationMs < 15000 || snapCount < 5) {
+      contest.codeRunId = -1; contest.code = null;
+      contest.status = "tooshort"; contest.error = ""; contest.waitUntil = 0;
+      sharedMsg = "";
+      return;
+    }
+    contest.codeRunId = runId;
+    contest.status = "coding"; contest.error = "";
+    var samples = snapshot.slice();
+    if (samples.length > 30) {
+      var picked = [];
+      for (var i = 0; i < 30; i++) picked.push(samples[Math.floor(i * samples.length / 30)]);
+      samples = picked;
+    }
+    var snap = { samples: samples, count: snapCount, firstMs: snapFirst, lastMs: snapLast };
+    var startMs = contest.startMs;
+    function stale() { return runId !== contest.runId; }
+    function finish(ok, code, err) {
+      if (contest.codeRunId === runId) contest.codeRunId = -1;
+      contest.waitUntil = 0;
+      if (stale()) return; // never overwrite a newer run
+      if (ok) { contest.code = code; contest.status = "coded"; }
+      else { contest.status = "unavailable"; contest.error = err || ""; }
+    }
+    // wait for seed (bounded), then for rate window + seed age + min duration
+    var seedWait = contest.seedToken ? Promise.resolve(true)
+      : Promise.race([ensureSeed(), sleepMs(50000).then(function () { return !!contest.seedToken; })]);
+    seedWait.then(function (hasSeed) {
+      if (!hasSeed || !contest.seedToken) { finish(false, null, "no_seed"); scheduleSeedPrefetch(); return null; }
+      var earliest = Math.max(
+        contest.lastRequestAt + 30250,
+        contest.seedIssuedAt + 15250,
+        startMs + 15250);
+      var wait = earliest - performance.now();
+      if (wait > 0) {
+        contest.status = "waiting"; contest.waitUntil = performance.now() + wait;
+        return sleepMs(wait);
+      }
+      return null;
+    }).then(function (v) {
+      if (v === null && contest.codeRunId !== runId) return null; // finished above
+      if (!contest.seedToken) return null;
+      contest.status = "coding"; contest.waitUntil = 0;
+      var payload = { day: L.DAY, score: score, cap: L.CAP,
+        seedToken: contest.seedToken, seed: contest.seed,
+        durationMs: Math.round(performance.now() - startMs),
+        inputSnapshot: snap };
+      function attempt() { return contestPost("/code", payload); }
+      return attempt().then(function (r) {
+        if (r.status === 429) {
+          return r.json().catch(function () { return {}; }).then(function (j) {
+            var w = retryAfterMs(j, 30);
+            if (!stale()) { contest.status = "waiting"; contest.waitUntil = performance.now() + w; }
+            return sleepMs(w).then(function () {
+              if (!stale()) { contest.status = "coding"; contest.waitUntil = 0; }
+              return attempt();
+            });
+          });
+        }
+        return r;
+      }).then(function (r) { return r.json().catch(function () { return {}; }); })
+      .then(function (j) {
+        // seed is single-use once server accepted/rejected the code call;
+        // clear it unless rejection was purely rate-limit (handled above)
+        if (j && j.ok && j.code) {
+          contest.seed = null; contest.seedToken = null; contest.seedIssuedAt = 0;
+          finish(true, j.code);
+        } else {
+          var err = (j && j.error) || "code_failed";
+          if (err !== "rate_limited") { contest.seed = null; contest.seedToken = null; contest.seedIssuedAt = 0; }
+          finish(false, null, err);
+        }
+        scheduleSeedPrefetch();
+      });
+    }).catch(function (e) {
+      finish(false, null, String(e && e.message || e));
+      scheduleSeedPrefetch();
+    });
+  }
+  function contestPending() {
+    return contest.codeRunId === contest.runId &&
+      (contest.status === "coding" || contest.status === "waiting");
+  }
+  function contestWaitSec() {
+    return Math.max(0, Math.ceil((contest.waitUntil - performance.now()) / 1000));
+  }
+
+
+  // ---- game flow ----
+  function nextPopGolden() { return L.isGoldenPop(S.popped + 1); }
+  function needleNow() { return L.needlePos(needlePhase); }
+  function newBottle() {
+    zoneCenter = L.makeZone(rng, elapsed);
+    fizzMax = L.fizzFor(elapsed);
+    fizz = fizzMax;
+    roundT = 0;
+    bottleHue = (rng() * 360) | 0;
+  }
+  function reset() {
+    var best = S.best;
+    S = L.makeState(); S.best = best; S.screen = "playing";
+    particles = []; floaters = []; elapsed = 0; sharedMsg = "";
+    cooldownLeft = 0; cork = null; spray = null; needlePhase = 0;
+    lastJudge = ""; judgeT = 0;
+    contestRunStart();
+    newBottle();
+  }
+  function burst(x, y, color, n, spd) {
+    for (var j = 0; j < n; j++) {
+      var a = Math.random() * 6.283, v = (0.3 + Math.random() * 0.7) * (spd || 240);
+      particles.push({ x: x, y: y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 60,
+        life: 0.45 + Math.random() * 0.45, age: 0, color: color, r: 2 + Math.random() * 3.5 });
+    }
+  }
+  function floater(x, y, text, color, big) {
+    floaters.push({ x: x, y: y, text: text, color: color, age: 0, big: !!big });
+  }
+  function bottleX() { return WW / 2; }
+  var BOTTLE_TOP = 196, BOTTLE_BOT = 452;
+  function gaugeRect() { return { x: WW / 2 - 196, y: 492, w: 392, h: 44 }; }
+  function popRect() { return { x: WW / 2 - 130, y: 568, w: 260, h: 72 }; }
+  function acceptPop(x, y) {
+    if (S.screen !== "playing") return false;
+    if (cooldownLeft > 0) return false;
+    cooldownLeft = L.COOLDOWN;
+    recordInput(x, y, "tap");
+    return true;
+  }
+  function launchCork(golden) {
+    cork = { x: bottleX(), y: BOTTLE_TOP - 6, vx: (Math.random() - 0.5) * 160,
+      vy: -560 - Math.random() * 140, rot: 0, t: 0, golden: golden };
+  }
+  function goodPop(kind) {
+    var golden = nextPopGolden();
+    var perfect = kind === "perfect";
+    var pts = L.scorePoints(S.combo, golden, perfect);
+    S.score += pts; S.popped++;
+    if (perfect) S.perfects++;
+    if (golden) S.golden++;
+    S.chain++;
+    var nc = L.comboForChain(S.chain);
+    if (nc > S.combo) { S.combo = nc; floater(WW / 2, 300, "COMBO x" + S.combo + "!", "#ffd94d", true); }
+    lastJudge = kind; judgeT = 0.9;
+    spray = { golden: golden, perfect: perfect, t: 0 };
+    launchCork(golden);
+    floater(bottleX(), 150, "+" + pts + (golden ? " ★" : ""), golden ? "#ffd94d" : "#bffcff", golden || perfect);
+    floater(bottleX(), 178, golden ? "GOLDEN POP! 🍾" : (perfect ? "PERFECT POP! 🎉" : "POP! 🍾"),
+      golden ? "#ffd94d" : (perfect ? "#8dff9a" : "#ffe3f2"), false);
+    burst(bottleX(), BOTTLE_TOP, golden ? "#ffd94d" : "#ffe9a8", golden ? 52 : (perfect ? 40 : 28), 360);
+    burst(bottleX(), BOTTLE_TOP - 30, "#ff8cd1", 14, 280);
+    shake = Math.max(shake, golden ? 9 : 4);
+    tone(180, 0.12, "square", 0.16, 60);                       // cork thump
+    setTimeout(function () { tone(golden ? 1180 : (perfect ? 990 : 760), 0.22, "triangle", 0.13, golden ? 1760 : 1240); }, 70);
+    buzz(golden ? 45 : 25);
+    newBottle();
+  }
+  function mistake(kind) {
+    S.mistakes++; S.hearts--;
+    S.chain = 0; S.combo = 1;
+    lastJudge = "miss"; judgeT = 0.9;
+    shake = Math.max(shake, 13);
+    if (kind === "fizzle") {
+      floater(bottleX(), 150, "FIZZLE! -1 ♥", "#ff5d7a", true);
+      floater(bottleX(), 178, "outside the green zone", "#ffb0c0", false);
+      burst(bottleX(), BOTTLE_TOP, "#9a8ab8", 22, 200);
+      tone(300, 0.35, "sawtooth", 0.11, 80);
+    } else {
+      floater(bottleX(), 150, "WENT FLAT! -1 ♥", "#ff5d7a", true);
+      floater(bottleX(), 178, "pop before the fizz runs out", "#ffb0c0", false);
+      burst(bottleX(), BOTTLE_TOP + 60, "#6a5a8a", 22, 180);
+      tone(520, 0.4, "sine", 0.12, 140);
+    }
+    buzz(90);
+    if (S.hearts <= 0) { endGame(); return; }
+    newBottle();
+  }
+  // One accepted POP attempt. Returns true if it counted (not on cooldown).
+  function pop(x, y) {
+    var r = popRect();
+    if (!acceptPop(x == null ? r.x + r.w / 2 : x, y == null ? r.y + r.h / 2 : y)) return false;
+    var kind = L.judge(needleNow(), zoneCenter, elapsed);
+    if (kind === "miss") mistake("fizzle");
+    else goodPop(kind);
+    return true;
+  }
+  function endGame() {
+    if (S.screen !== "playing") return;
+    var bonus = L.flawlessBonus(S.mistakes, S.popped);
+    S.flawless = bonus > 0;
+    S.score += bonus;
+    S.screen = "over"; sharedMsg = "";
+    overAt = performance.now();
+    if (S.score > S.best) {
+      S.best = S.score;
+      try { localStorage.setItem("neon_toast_best", String(S.best)); } catch (e) {}
+    }
+    tone(660, 0.25, "triangle", 0.12);
+    setTimeout(function () { tone(880, 0.3, "triangle", 0.12); }, 160);
+    setTimeout(function () { tone(1320, 0.4, "triangle", 0.12); }, 340);
+    contestCode();
+  }
+  function shareText() {
+    return "I scored " + S.score + " on Day 97 Neon Toast — beat me: https://raymartin361.github.io/daily-games/neon-toast/" +
+      (contest.code ? " Contest code: " + contest.code : "");
+  }
+  function doShare() {
+    var text = shareText();
+    if (navigator.share) {
+      navigator.share({ title: "Day 97: Neon Toast", text: text }).then(function () {
+        sharedMsg = "Shared!";
+      }).catch(function () {});
+    } else if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () { sharedMsg = "Copied to clipboard!"; })
+        .catch(function () { sharedMsg = "Copy failed — screenshot it!"; });
+    } else sharedMsg = "Screenshot your score!";
+  }
+  function shareRect() { return { x: WW / 2 - 196, y: 548, w: 184, h: 56 }; }
+  function againRect() { return { x: WW / 2 + 12, y: 548, w: 184, h: 56 }; }
+  function inRect(p, r) { return p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h; }
+
+  // ---- input ----
+  function toWorld(cx, cy) { return { x: (cx - offX) / scale, y: (cy - offY) / scale }; }
+  function pointerDown(cx, cy) {
+    audio();
+    var p = toWorld(cx, cy);
+    if (S.screen === "title") { reset(); return; }
+    if (S.screen === "over") {
+      if (inRect(p, shareRect())) { doShare(); return; }
+      if (contestPending()) return; // countdown on card is the single status
+      if (performance.now() - overAt > 700) reset();
+      return;
+    }
+    pop(p.x, p.y);
+  }
+  canvas.addEventListener("pointerdown", function (e) { pointerDown(e.clientX, e.clientY); });
+  window.addEventListener("keydown", function (e) {
+    var k = e.key.toLowerCase();
+    if (k === "m") muted = !muted;
+    if (S.screen === "playing" && e.key === " ") pop();
+    if ((e.key === " " || e.key === "Enter") && S.screen !== "playing") pointerDown(VW / 2, VH / 2);
+    if (e.key === " ") e.preventDefault();
+  });
+
+  // ---- update ----
+  function update(dt) {
+    var j;
+    for (j = particles.length - 1; j >= 0; j--) {
+      var p = particles[j]; p.age += dt;
+      p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 380 * dt;
+      if (p.age >= p.life) particles.splice(j, 1);
+    }
+    for (j = floaters.length - 1; j >= 0; j--) {
+      floaters[j].age += dt; floaters[j].y -= 46 * dt;
+      if (floaters[j].age > 1.05) floaters.splice(j, 1);
+    }
+    for (j = 0; j < confetti.length; j++) {
+      confetti[j].y += confetti[j].vy * dt;
+      if (confetti[j].y > 1.02) { confetti[j].y = -0.02; confetti[j].x = Math.random(); }
+    }
+    if (shake > 0) shake = Math.max(0, shake - dt * 42);
+    if (judgeT > 0) judgeT -= dt;
+    if (spray) { spray.t += dt / 0.7; if (spray.t >= 1) spray = null; }
+    if (cork) {
+      cork.t += dt; cork.x += cork.vx * dt; cork.y += cork.vy * dt;
+      cork.vy += 900 * dt; cork.rot += dt * 9;
+      if (cork.t > 1.1) cork = null;
+    }
+    if (S.screen !== "playing") return;
+    elapsed += dt;
+    S.timeLeft = L.timeLeftAt(elapsed);
+    if (S.timeLeft <= 0) { endGame(); return; }
+    if (cooldownLeft > 0) cooldownLeft = Math.max(0, cooldownLeft - dt);
+    needlePhase += L.needleSpeed(elapsed) * dt;
+    roundT += dt;
+    fizz -= dt;
+    if (fizz <= 0) { mistake("flat"); return; }
+    if (AUTO && cooldownLeft <= 0) {
+      // autoplay pops dead-center (perfect zone), like a good player
+      if (L.judge(needleNow(), zoneCenter, elapsed) === "perfect") pop();
+    }
+  }
+
+  // ---- drawing ----
+  function rr(x, y, w, h, r) {
+    r = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+  function text(str, x, y, size, color, align, weight) {
+    ctx.font = (weight || 800) + " " + size + "px 'Segoe UI',system-ui,sans-serif";
+    ctx.textAlign = align || "center";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = color;
+    ctx.fillText(str, x, y);
+  }
+  function drawBottle(cx, golden) {
+    var top = BOTTLE_TOP, bot = BOTTLE_BOT;
+    var body = golden ? "#8a5c06" : "#14532d";
+    var bodyHi = golden ? "#ffd94d" : "#2ee66b";
+    var foil = golden ? "#ffe98a" : "#ff8cd1";
+    ctx.save();
+    ctx.shadowColor = golden ? "#ffd94d" : "rgba(46,230,107,0.55)";
+    ctx.shadowBlur = golden ? 30 : 16;
+    // body + shoulders + neck as one silhouette
+    ctx.fillStyle = body;
+    ctx.beginPath();
+    ctx.moveTo(cx - 62, bot);
+    ctx.lineTo(cx - 62, top + 118);
+    ctx.quadraticCurveTo(cx - 62, top + 62, cx - 21, top + 40);
+    ctx.lineTo(cx - 21, top + 8);
+    ctx.lineTo(cx + 21, top + 8);
+    ctx.lineTo(cx + 21, top + 40);
+    ctx.quadraticCurveTo(cx + 62, top + 62, cx + 62, top + 118);
+    ctx.lineTo(cx + 62, bot);
+    ctx.quadraticCurveTo(cx + 62, bot + 14, cx + 46, bot + 14);
+    ctx.lineTo(cx - 46, bot + 14);
+    ctx.quadraticCurveTo(cx - 62, bot + 14, cx - 62, bot);
+    ctx.closePath(); ctx.fill();
+    ctx.shadowBlur = 0;
+    // glass highlight
+    ctx.globalAlpha = 0.35; ctx.fillStyle = "#ffffff";
+    rr(cx - 48, top + 130, 16, bot - top - 160, 8); ctx.fill();
+    ctx.globalAlpha = 1;
+    // foil cap
+    ctx.fillStyle = foil;
+    rr(cx - 25, top - 4, 50, 52, 8); ctx.fill();
+    ctx.fillStyle = "rgba(0,0,0,0.18)";
+    for (var fx = -18; fx <= 18; fx += 9) ctx.fillRect(cx + fx, top - 2, 3, 48);
+    // cork peeking out (until popped spray is running)
+    if (!spray) {
+      ctx.fillStyle = "#d9a05b";
+      rr(cx - 14, top - 22, 28, 22, 6); ctx.fill();
+      ctx.fillStyle = "#b97e3a";
+      rr(cx - 17, top - 26, 34, 10, 5); ctx.fill();
+    }
+    // label
+    ctx.fillStyle = golden ? "#fff3c4" : "#fff8ec";
+    rr(cx - 48, top + 168, 96, 74, 10); ctx.fill();
+    ctx.strokeStyle = golden ? "#e8a812" : "#d94f8a"; ctx.lineWidth = 3;
+    rr(cx - 48, top + 168, 96, 74, 10); ctx.stroke();
+    text(golden ? "★ GOLD ★" : "2027", cx, top + 194, 22, golden ? "#b97e06" : "#7a1f4d");
+    text(golden ? "5x POP!" : "NEON TOAST", cx, top + 220, 13, "#7a5a2a");
+    // rising bubbles in the body
+    ctx.fillStyle = "rgba(255,255,255,0.5)";
+    for (var b = 0; b < 14; b++) {
+      var bx = cx - 44 + ((b * 37) % 88);
+      var by = bot - ((elapsed * (26 + b * 4) + b * 53) % (bot - top - 150));
+      ctx.beginPath(); ctx.arc(bx, by, 2 + (b % 3), 0, 6.283); ctx.fill();
+    }
+    ctx.restore();
+    // champagne spray fountain
+    if (spray) {
+      var st = spray.t;
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, 1 - st);
+      for (var s2 = 0; s2 < 26; s2++) {
+        var ang = -Math.PI / 2 + (s2 / 25 - 0.5) * 1.15;
+        var dist = st * (150 + (s2 % 5) * 34);
+        var sx = cx + Math.cos(ang) * dist;
+        var sy = top - 10 + Math.sin(ang) * dist + st * st * 130;
+        ctx.fillStyle = spray.golden ? "#ffd94d" : "#ffe9a8";
+        ctx.shadowColor = ctx.fillStyle; ctx.shadowBlur = 10;
+        ctx.beginPath(); ctx.arc(sx, sy, 3.5 - st * 1.6, 0, 6.283); ctx.fill();
+      }
+      ctx.restore();
+    }
+    // flying cork
+    if (cork) {
+      ctx.save();
+      ctx.translate(cork.x, cork.y); ctx.rotate(cork.rot);
+      ctx.fillStyle = "#d9a05b"; rr(-11, -8, 22, 16, 5); ctx.fill();
+      ctx.fillStyle = "#b97e3a"; rr(-13, -13, 26, 8, 4); ctx.fill();
+      ctx.restore();
+    }
+  }
+  function drawGauge() {
+    var g = gaugeRect();
+    var zh = L.zoneHalf(elapsed), ph = L.perfectHalf(elapsed);
+    var inZone = L.judge(needleNow(), zoneCenter, elapsed) !== "miss";
+    var inPerfect = L.judge(needleNow(), zoneCenter, elapsed) === "perfect";
+    // track
+    ctx.fillStyle = "rgba(20,12,52,0.95)";
+    rr(g.x, g.y, g.w, g.h, 22); ctx.fill();
+    ctx.strokeStyle = inPerfect ? "#ffd94d" : (inZone ? "#2ee66b" : "#6a4ac8");
+    ctx.lineWidth = inZone ? 5 : 3;
+    ctx.shadowColor = ctx.strokeStyle; ctx.shadowBlur = inZone ? 22 : 8;
+    rr(g.x, g.y, g.w, g.h, 22); ctx.stroke();
+    ctx.shadowBlur = 0;
+    // red danger ends
+    ctx.fillStyle = "rgba(255,59,87,0.30)";
+    rr(g.x + 6, g.y + 6, g.w * 0.10, g.h - 12, 14); ctx.fill();
+    rr(g.x + g.w * 0.90 - 6, g.y + 6, g.w * 0.10, g.h - 12, 14); ctx.fill();
+    // green zone
+    var zx = g.x + (zoneCenter - zh) * g.w, zw = zh * 2 * g.w;
+    ctx.fillStyle = "#1d9e75";
+    ctx.shadowColor = "#2ee66b"; ctx.shadowBlur = inZone ? 24 : 10;
+    rr(zx, g.y + 5, zw, g.h - 10, 12); ctx.fill();
+    ctx.shadowBlur = 0;
+    // perfect center
+    var px = g.x + (zoneCenter - ph) * g.w, pw = Math.max(8, ph * 2 * g.w);
+    ctx.fillStyle = "#ffd94d";
+    ctx.shadowColor = "#ffd94d"; ctx.shadowBlur = inPerfect ? 26 : 12;
+    rr(px, g.y + 3, pw, g.h - 6, 8); ctx.fill();
+    ctx.shadowBlur = 0;
+    text("★", g.x + zoneCenter * g.w, g.y + g.h / 2 + 1, 18, "#7a4d00");
+    // needle
+    var nx = g.x + needleNow() * g.w;
+    ctx.fillStyle = "#ffffff";
+    ctx.shadowColor = "#ffffff"; ctx.shadowBlur = 14;
+    rr(nx - 4, g.y - 10, 8, g.h + 20, 4); ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.beginPath();
+    ctx.moveTo(nx - 11, g.y - 22); ctx.lineTo(nx + 11, g.y - 22); ctx.lineTo(nx, g.y - 8);
+    ctx.closePath(); ctx.fillStyle = inPerfect ? "#ffd94d" : "#ffffff"; ctx.fill();
+    text(inPerfect ? "★ PERFECT — POP! ★" : (inZone ? "IN THE ZONE — POP!" : "tap POP in the green!"),
+      WW / 2, g.y - 38, 17, inPerfect ? "#ffd94d" : (inZone ? "#8dff9a" : "#cdb8ff"));
+  }
+  function drawScene() {
+    var g = ctx.createLinearGradient(0, 0, 0, WH);
+    g.addColorStop(0, "#33136e"); g.addColorStop(0.55, "#22104e"); g.addColorStop(1, "#160a2e");
+    ctx.fillStyle = g; ctx.fillRect(0, 0, WW, WH);
+    var j;
+    for (j = 0; j < stars.length; j++) {
+      var st = stars[j];
+      ctx.globalAlpha = 0.35 + 0.3 * Math.sin(elapsed * 2 + st.ph);
+      ctx.fillStyle = "#ffe9f6";
+      ctx.beginPath(); ctx.arc(st.x * WW, L.HUD_H + st.y * (WH - L.HUD_H), st.s, 0, 6.283); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    // falling confetti
+    for (j = 0; j < confetti.length; j++) {
+      var cf = confetti[j];
+      ctx.save();
+      ctx.translate(cf.x * WW + Math.sin(elapsed * 1.6 + cf.ph) * 12, L.HUD_H + cf.y * (WH - L.HUD_H));
+      ctx.rotate(elapsed * 2 + cf.ph);
+      ctx.globalAlpha = 0.75; ctx.fillStyle = cf.c;
+      ctx.fillRect(-4, -2, 8, 4);
+      ctx.restore();
+    }
+    ctx.globalAlpha = 1;
+    if (S.screen === "playing" || S.screen === "over") {
+      var golden = nextPopGolden();
+      if (golden) text("★ NEXT BOTTLE GOLDEN 5x ★", WW / 2, 112, 19, "#ffd94d");
+      // fizz timer bar
+      var ff = L.clamp(fizz / fizzMax, 0, 1);
+      ctx.fillStyle = "rgba(255,255,255,0.16)";
+      rr(WW / 2 - 150, 128, 300, 14, 7); ctx.fill();
+      ctx.fillStyle = ff < 0.3 ? "#ff5d7a" : (ff < 0.6 ? "#ffb03a" : "#ffe9a8");
+      if (ff > 0.02) { rr(WW / 2 - 150, 128, 300 * ff, 14, 7); ctx.fill(); }
+      text("🍾", WW / 2 - 182, 135, 24, "#ffffff");
+      text("fizz…", WW / 2 + 186, 135, 13, "#cdb8ff");
+      drawBottle(bottleX(), golden);
+      drawGauge();
+      // POP button (glows when needle is in the zone)
+      var pr = popRect();
+      var hot = S.screen === "playing" && L.judge(needleNow(), zoneCenter, elapsed) !== "miss";
+      var pulse = hot ? 1 + Math.sin(elapsed * 14) * 0.03 : 1;
+      ctx.save();
+      ctx.translate(pr.x + pr.w / 2, pr.y + pr.h / 2); ctx.scale(pulse, pulse);
+      ctx.fillStyle = hot ? "#1d9e75" : "#7a3ad6";
+      ctx.shadowColor = hot ? "#2ee66b" : "#7a3ad6"; ctx.shadowBlur = hot ? 30 : 10;
+      rr(-pr.w / 2, -pr.h / 2, pr.w, pr.h, 36); ctx.fill();
+      ctx.shadowBlur = 0;
+      text(hot ? "🍾 POP NOW!" : "🍾 POP!", 0, 2, 30, "#ffffff");
+      ctx.restore();
+      text("or tap anywhere / Space", WW / 2, pr.y + pr.h + 24, 14, "#a8c8ff", "center", 600);
+    }
+    for (j = 0; j < particles.length; j++) {
+      var pp = particles[j];
+      ctx.globalAlpha = Math.max(0, 1 - pp.age / pp.life);
+      ctx.fillStyle = pp.color;
+      ctx.beginPath(); ctx.arc(pp.x, pp.y, pp.r, 0, 6.283); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    for (j = 0; j < floaters.length; j++) {
+      var fl = floaters[j];
+      ctx.globalAlpha = Math.max(0, 1 - fl.age / 1.05);
+      ctx.shadowColor = "rgba(10,8,32,0.85)"; ctx.shadowBlur = 6;
+      text(fl.text, fl.x, fl.y, fl.big ? 30 : 21, fl.color);
+      ctx.shadowBlur = 0;
+    }
+    ctx.globalAlpha = 1;
+  }
+  function drawHUD() {
+    ctx.fillStyle = "rgba(22,10,46,0.94)";
+    ctx.fillRect(0, 0, WW, L.HUD_H);
+    text("SCORE", 66, 15, 13, "#a8c8ff");
+    text(String(S.score), 66, 40, 27, "#ffffff");
+    text("TIME", WW / 2, 15, 13, "#a8c8ff");
+    text(String(Math.ceil(S.timeLeft)), WW / 2, 40, 30, S.timeLeft <= 10 ? "#ff5d7a" : "#6cf0ff");
+    var hearts = "";
+    for (var i = 0; i < L.MAX_HEARTS; i++) hearts += i < S.hearts ? "♥" : "♡";
+    text(hearts, WW - 70, 24, 26, "#ff5d7a");
+    text("COMBO x" + S.combo, WW - 70, 52, 16, S.combo >= 4 ? "#ffd94d" : "#b18cff");
+    text("POPPED " + S.popped, 66, L.HUD_H - 16, 12, "#8dff9a");
+    if (S.screen === "playing" && nextPopGolden()) {
+      text("★ NEXT POP GOLDEN 5x ★", WW / 2, L.HUD_H - 14, 14, "#ffd94d");
+    }
+    ctx.fillStyle = "rgba(255,255,255,0.14)";
+    ctx.fillRect(0, L.HUD_H - 5, WW, 5);
+    ctx.fillStyle = S.timeLeft <= 10 ? "#ff5d7a" : "#ff8cd1";
+    ctx.fillRect(0, L.HUD_H - 5, WW * (S.timeLeft / L.GAME_TIME), 5);
+  }
+  function drawTitle() {
+    drawScene();
+    ctx.fillStyle = "rgba(22,10,46,0.70)";
+    ctx.fillRect(0, L.HUD_H, WW, WH - L.HUD_H);
+    // small bottles flanking the bottom, clear of the text
+    [[WW / 2 - 158, false], [WW / 2 + 158, true]].forEach(function (b) {
+      ctx.save();
+      ctx.translate(b[0], 596); ctx.scale(0.52, 0.52); ctx.translate(-b[0], -330);
+      drawBottle(b[0], b[1]);
+      ctx.restore();
+    });
+    text("— NEON —", WW / 2, 168, 30, "#ffc2d9");
+    text("TOAST", WW / 2, 224, 66, "#ffffff");
+    text("Day 97 · 60 seconds of New Year's Eve cork-popping!", WW / 2, 274, 17, "#ffe3f2", "center", 600);
+    text("🏆 $1 contest today — highest score wins!", WW / 2, 304, 17, "#ffd94d");
+    text("Tap POP when the needle hits the green zone: 100 x combo", WW / 2, 344, 16, "#e8ecff", "center", 600);
+    text("Dead-center ★ is PERFECT (+50) · every 6th bottle GOLDEN 5x", WW / 2, 372, 16, "#ffd94d", "center", 600);
+    text("Fizzle or a flat bottle = -1 ♥", WW / 2, 400, 16, "#ff9a9a", "center", 600);
+    var pulse = 1 + Math.sin(elapsed * 4) * 0.04;
+    ctx.save(); ctx.translate(WW / 2, 472); ctx.scale(pulse, pulse);
+    ctx.fillStyle = "#7a3ad6"; rr(-150, -32, 300, 64, 32); ctx.fill();
+    text("▶  START POPPING", 0, 2, 23, "#ffffff");
+    ctx.restore();
+    if (S.best > 0) text("Best: " + S.best, WW / 2, 668, 18, "#a8c8ff", "center", 600);
+  }
+  function drawOver() {
+    drawScene();
+    ctx.fillStyle = "rgba(22,10,46,0.68)";
+    ctx.fillRect(0, L.HUD_H, WW, WH - L.HUD_H);
+    ctx.fillStyle = "rgba(40,18,78,0.96)";
+    rr(WW / 2 - 212, 128, 424, 452, 24); ctx.fill();
+    ctx.strokeStyle = "#ff8cd1"; ctx.lineWidth = 3;
+    rr(WW / 2 - 212, 128, 424, 452, 24); ctx.stroke();
+    text(S.hearts <= 0 ? "PARTY'S OVER!" : "HAPPY NEW YEAR! 🎉", WW / 2, 172, 32, "#ffffff");
+    text("Day 97: Neon Toast", WW / 2, 210, 19, "#ffc2d9", "center", 600);
+    text("Score " + S.score, WW / 2, 262, 44, "#6cf0ff");
+    text("Popped: " + S.popped + "   ★ Perfect: " + S.perfects + "   Fizzles: " + S.mistakes, WW / 2, 314, 17, "#e8ecff", "center", 600);
+    if (S.flawless) text("FLAWLESS +500 — every cork a triumph!", WW / 2, 346, 18, "#ffd94d");
+    text("Best: " + S.best, WW / 2, 384, 18, "#a8c8ff", "center", 600);
+    // exactly one contest status line
+    if (contest.code) {
+      text("🏆 Contest code: " + contest.code, WW / 2, 440, 18, "#ffd94d");
+      text("Comment score + code to enter ($1!)", WW / 2, 472, 15, "#dbe8ff", "center", 600);
+    } else if (contest.status === "tooshort") {
+      text("🏆 Play a full run to get a contest code", WW / 2, 456, 16, "#ffd94d", "center", 600);
+    } else if (contest.status === "coding" || contest.status === "waiting" || contest.status === "seeding") {
+      var wsec = contestWaitSec();
+      text(wsec > 0 ? "🏆 Contest code in " + wsec + "s…" : "🏆 Getting your contest code…", WW / 2, 456, 17, "#ffd94d");
+    } else {
+      text("🏆 Contest code unavailable this run", WW / 2, 456, 16, "#9aa4d8", "center", 600);
+    }
+    if (sharedMsg) text(sharedMsg, WW / 2, 506, 15, "#8dff9a", "center", 600);
+    var sr = shareRect(), ar = againRect();
+    ctx.fillStyle = "#1d9e75"; rr(sr.x, sr.y, sr.w, sr.h, 28); ctx.fill();
+    text("📣 SHARE", sr.x + sr.w / 2, sr.y + sr.h / 2 + 1, 22, "#ffffff");
+    ctx.fillStyle = "#7a3ad6"; rr(ar.x, ar.y, ar.w, ar.h, 28); ctx.fill();
+    text("↻ PLAY AGAIN", ar.x + ar.w / 2, ar.y + ar.h / 2 + 1, 22, "#ffffff");
+  }
+  function draw() {
+    var dpr = canvas._dpr || 1;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = "#160a2e";
+    ctx.fillRect(0, 0, VW, VH);
+    ctx.translate(offX, offY);
+    ctx.scale(scale, scale);
+    if (shake > 0) ctx.translate((Math.random() - 0.5) * shake, (Math.random() - 0.5) * shake);
+    if (S.screen === "title") drawTitle();
+    else if (S.screen === "over") drawOver();
+    else drawScene();
+    drawHUD();
+  }
+  var last = performance.now();
+  function frame(now) {
+    var dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
+    last = now;
+    if (S.screen !== "playing") elapsed += dt;
+    update(dt);
+    draw();
+    requestAnimationFrame(frame);
+  }
+  rng = L.makeRng(97);
+  zoneCenter = 0.5;
+  resize();
+  ensureSeed(); // fetch at page load so 30s window elapses during title+play
+  if (AUTO) reset();
+  requestAnimationFrame(frame);
+
+  window.__game = {
+    state: function () {
+      var o = {}; for (var k in S) o[k] = S[k];
+      o.elapsed = elapsed;
+      o.needle = needleNow();
+      o.zoneCenter = zoneCenter;
+      o.judge = L.judge(needleNow(), zoneCenter, elapsed);
+      o.fizz = fizz;
+      o.cooldownLeft = cooldownLeft;
+      o.nextGolden = nextPopGolden();
+      o.world = { w: WW, h: WH };
+      o.contest = { status: contest.status, code: contest.code, hasSeed: !!contest.seedToken, runId: contest.runId, waitSec: contestWaitSec(), error: contest.error, pending: contestPending() };
+      o.snapshotCount = snapCount;
+      return o;
+    },
+    start: reset,
+    pop: pop,
+    popRect: popRect,
+    gaugeRect: gaugeRect,
+    shareRect: shareRect,
+    againRect: againRect,
+    setZone: function (c) { zoneCenter = c; },
+    setNeedleToZone: function () { needlePhase = zoneCenter / 2; },
+    setNeedle: function (pos) { needlePhase = pos / 2; },
+    setChain: function (n) { S.chain = n; S.combo = L.comboForChain(n); },
+    setPopped: function (n) { S.popped = n; },
+    setScore: function (n) { S.score = n; },
+    setHearts: function (n) { S.hearts = n; },
+    setCooldown: function (s) { cooldownLeft = s; },
+    setFizz: function (s) { fizz = s; },
+    setTimeLeft: function (t) { elapsed = L.GAME_TIME - t; S.timeLeft = t; },
+    world: function () { return { w: WW, h: WH }; },
+    spark: function (x, y, color, n) { burst(x, y, color || "#ffe9a8", n || 26, 320); },
+    clearFx: function () { particles = []; floaters = []; },
+    addFloater: floater
+  };
+})();
+</script>
+</body>
+</html>
