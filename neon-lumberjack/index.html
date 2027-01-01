@@ -1,0 +1,905 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Neon Lumberjack — Day 98</title>
+<meta name="description" content="Neon Lumberjack — 60 seconds of Timberman-style tree-chopping chaos! Tap left or right to chop that side for 100 x combo, dodge the branches, every 6th log is GOLDEN (5x). A branch on your side costs a heart!">
+<script data-goatcounter="https://raymartin.goatcounter.com/count" async src="//gc.zgo.at/count.js"></script>
+<style>
+html,body{overflow:hidden;position:fixed;width:100%;overscroll-behavior:none}
+html,body{height:100%;margin:0;padding:0;background:#0a1f2e;touch-action:none;-webkit-user-select:none;user-select:none;font-family:'Segoe UI',system-ui,sans-serif}
+#c{position:fixed;inset:0;display:block;touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+/* Neon Lumberjack — Day 98. 60-second Timberman-style chopping.
+   A neon tree trunk of stacked log segments stands center screen;
+   some segments have a branch sticking LEFT or RIGHT. Tap the left
+   or right half (or ArrowLeft/ArrowRight / A/D) to chop from that
+   side: the bottom segment flies off and the stack drops. If the
+   segment that drops to lumberjack height has a branch on your
+   side, you take a hit: -1 of 3 hearts and combo resets. Each
+   successful chop = 100 x combo; chain 4 successful chops raises
+   combo x1->x5; every 6th chop is a GOLDEN log worth 5x. Branch
+   density ramps up over the minute. Flawless (no hearts lost) +500.
+   Every accepted chop shares a global 0.35s cooldown, so max chops
+   = floor(60/0.35)+1 = 172, and the perfect-play maximum (100 x
+   combo ladder, every 6th golden 5x) is exactly 136,000 + 500
+   flawless = 136,500. Contest cap 137,000 (rounded up to next 1000).
+   M mutes. $1 contest (Day 98): seed fetched once at page load and
+   cached across restarts, sparse input snapshot recorded, contest
+   code fetched once at game over and shown on the share card. Any
+   failure = contest unavailable, game unaffected. */
+if (typeof document !== "undefined") {
+  document.addEventListener("touchmove", function (e) { e.preventDefault(); }, { passive: false });
+}
+
+//LOGIC-START
+var LumberjackLogic = (function () {
+  var W = 480, H = 720, GAME_TIME = 60, MAX_HEARTS = 3, HUD_H = 76;
+  var POINTS = 100, FLAWLESS_BONUS = 500, DAY = 98, CAP = 137000;
+  var COOLDOWN = 0.35;               // global accepted-chop cooldown
+  var MAX_CHOPS = Math.floor(GAME_TIME / COOLDOWN) + 1;        // 172
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  function computeWorld(vw) {
+    var w = Math.round(vw * 0.92);
+    if (w < 480) w = 480;
+    if (w > 1120) w = 1120;
+    return { w: w, h: 720 };
+  }
+  // combo used by the NEXT chop, given chops already chained:
+  // chops 1-4 x1, 5-8 x2, 9-12 x3, 13-16 x4, 17+ x5
+  function comboForChain(chain) {
+    var c = 1 + Math.floor(chain / 4);
+    return c > 5 ? 5 : c;
+  }
+  function isGoldenChop(chopNumber) { return chopNumber > 0 && chopNumber % 6 === 0; }
+  function scorePoints(combo, golden) {
+    return POINTS * combo * (golden ? 5 : 1);
+  }
+  // points for chop number n (1-based) in an unbroken chain
+  function chopPoints(n) {
+    return scorePoints(comboForChain(n - 1), isGoldenChop(n));
+  }
+  function perfectPlayMax() {
+    var s = 0;
+    for (var n = 1; n <= MAX_CHOPS; n++) s += chopPoints(n);
+    return s + FLAWLESS_BONUS;
+  }
+  function flawlessBonus(mistakes, chopped) { return (mistakes === 0 && chopped > 0) ? FLAWLESS_BONUS : 0; }
+  // branch density ramps up over the minute: 35% -> 70% of segments
+  function branchChance(elapsed) { return clamp(0.35 + elapsed * (0.35 / 60), 0.35, 0.70); }
+  // a segment's branch: -1 left, 0 none, 1 right. The first segments
+  // of a run are always clear so the player can find the rhythm.
+  function makeSegment(rng, elapsed, index) {
+    if (index != null && index < 3) return 0;
+    if (rng() >= branchChance(elapsed)) return 0;
+    return rng() < 0.5 ? -1 : 1;
+  }
+  // hit when the branch is on the same side the player stands
+  function isHit(branch, side) { return branch !== 0 && branch === side; }
+  // side that avoids the incoming segment's branch (autoplay helper)
+  function safeSide(nextBranch, currentSide) {
+    if (nextBranch === -1) return 1;
+    if (nextBranch === 1) return -1;
+    return currentSide || -1;
+  }
+  function timeLeftAt(elapsed) { return Math.max(0, GAME_TIME - elapsed); }
+  function makeState() {
+    return { screen: "title", score: 0, best: 0, combo: 1, chain: 0,
+      chopped: 0, golden: 0, mistakes: 0, hearts: MAX_HEARTS, side: -1,
+      timeLeft: GAME_TIME, flawless: false };
+  }
+  // mulberry32 seeded rng (contest seed drives branch placement)
+  function makeRng(seed) {
+    var a = (seed >>> 0) || 123456789;
+    return function () {
+      a |= 0; a = a + 0x6D2B79F5 | 0;
+      var t = Math.imul(a ^ a >>> 15, 1 | a);
+      t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+      return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
+  }
+  return { W: W, H: H, GAME_TIME: GAME_TIME, MAX_HEARTS: MAX_HEARTS, HUD_H: HUD_H,
+    POINTS: POINTS, FLAWLESS_BONUS: FLAWLESS_BONUS,
+    DAY: DAY, CAP: CAP, COOLDOWN: COOLDOWN, MAX_CHOPS: MAX_CHOPS,
+    clamp: clamp, computeWorld: computeWorld, comboForChain: comboForChain,
+    isGoldenChop: isGoldenChop, scorePoints: scorePoints, chopPoints: chopPoints,
+    perfectPlayMax: perfectPlayMax, flawlessBonus: flawlessBonus,
+    branchChance: branchChance, makeSegment: makeSegment, isHit: isHit,
+    safeSide: safeSide, timeLeftAt: timeLeftAt,
+    makeState: makeState, makeRng: makeRng };
+})();
+if (typeof window !== "undefined") window.LumberjackLogic = LumberjackLogic;
+//LOGIC-END
+
+(function () {
+  var L = LumberjackLogic;
+  var canvas = document.getElementById("c");
+  var ctx = canvas.getContext("2d");
+  var VW = 480, VH = 720, scale = 1, offX = 0, offY = 0;
+  var WW = 480, WH = 720;
+  var AUTO = /[?&]auto=1/.test(location.search);
+  function resize() {
+    var dpr = Math.min(window.devicePixelRatio || 1, 3);
+    VW = window.innerWidth; VH = window.innerHeight;
+    canvas.width = Math.round(VW * dpr);
+    canvas.height = Math.round(VH * dpr);
+    canvas.style.width = VW + "px";
+    canvas.style.height = VH + "px";
+    var world = L.computeWorld(VW);
+    WW = world.w; WH = world.h;
+    scale = Math.min(VW / WW, VH / WH);
+    offX = (VW - WW * scale) / 2;
+    offY = (VH - WH * scale) / 2;
+    canvas._dpr = dpr;
+  }
+  window.addEventListener("resize", resize);
+  window.addEventListener("orientationchange", resize);
+
+  // ---- audio ----
+  var AC = null, muted = false;
+  function audio() {
+    if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
+    if (AC && AC.state === "suspended") AC.resume();
+    return AC;
+  }
+  function tone(freq, dur, type, vol, slide) {
+    if (muted) return;
+    var ac = audio(); if (!ac) return;
+    var o = ac.createOscillator(), g = ac.createGain();
+    o.type = type || "sine"; o.frequency.value = freq;
+    if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(30, slide), ac.currentTime + dur);
+    g.gain.setValueAtTime(vol || 0.12, ac.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + dur);
+    o.connect(g); g.connect(ac.destination);
+    o.start(); o.stop(ac.currentTime + dur);
+  }
+  function buzz(ms) { if (navigator.vibrate) { try { navigator.vibrate(ms); } catch (e) {} } }
+
+  // ---- state (before contest block: recordInput/contestCode use it) ----
+  var S = L.makeState();
+  try { S.best = parseInt(localStorage.getItem("neon_lumberjack_best") || "0", 10) || 0; } catch (e) {}
+  var particles = [], floaters = [], stars = [], snow = [];
+  var elapsed = 0, overAt = 0, shake = 0, sharedMsg = "";
+  var rng = L.makeRng((Math.random() * 1e9) | 0);
+  var segments = [];                 // branch per segment, [0] = bottom
+  var cooldownLeft = 0;              // accepted-chop cooldown
+  var flying = [];                   // chopped segments flying off
+  var dropAnim = 1;                  // 0..1 stack-drop animation
+  var swingT = 1;                    // 0..1 axe swing animation
+  var hitFlash = 0;
+  var SEG_H = 64, GROUND_Y = 660, TRUNK_W = 112;
+  for (var i = 0; i < 60; i++) stars.push({ x: Math.random(), y: Math.random(), s: 1 + Math.random() * 2, ph: Math.random() * 6.28 });
+  for (var ci = 0; ci < 40; ci++) snow.push({ x: Math.random(), y: Math.random(), vy: 0.015 + Math.random() * 0.03, ph: Math.random() * 6.28, r: 1.5 + Math.random() * 2.5 });
+
+  // ---- contest ----
+  // Robust flow (fixed Dec 27, 2026 after Ray hit fetching/retry on restart):
+  // seed fetched ONCE per page session and cached while unused; restarts reuse
+  // it (no refetch -> no self-inflicted 429). Single-flight seed fetch with
+  // bounded 429 wait-retry in background. Game over waits for seed if needed,
+  // then waits out the 30s rate window / 15s seed age with a countdown, calls
+  // /code once (+one 429 retry). Run-id guard: stale results never overwrite
+  // a newer run; restart is held only while a code fetch is finishing.
+  var CONTEST_URL = "https://contest-verify.raymartin361.deno.net";
+  var contest = { seed: null, seedToken: null, seedIssuedAt: 0, code: null,
+    status: "idle", startMs: 0, runId: 0, lastRequestAt: 0, waitUntil: 0,
+    seedPromise: null, seedTimer: null, codeRunId: -1, error: "" };
+  var snapshot = [], snapCount = 0, snapFirst = 0, snapLast = 0, lastSnapAt = -1, snapGap = 500;
+  function recordInput(x, y, type) {
+    if (S.screen !== "playing") return;
+    var t = Math.round(elapsed * 1000);
+    snapCount++;
+    if (snapCount === 1) snapFirst = t;
+    snapLast = t;
+    if (t - lastSnapAt >= snapGap && snapshot.length < 60) {
+      lastSnapAt = t;
+      snapGap = 400 + Math.random() * 600;
+      snapshot.push({ t: t, x: L.clamp(x / WW, 0, 1), y: L.clamp(y / WH, 0, 1), type: type || "tap" });
+    }
+  }
+  function fetchWithTimeout(url, opts, ms) {
+    return new Promise(function (resolve, reject) {
+      var done = false;
+      var timer = setTimeout(function () { if (!done) { done = true; reject(new Error("timeout")); } }, ms);
+      fetch(url, opts).then(function (r) {
+        if (done) return; done = true; clearTimeout(timer); resolve(r);
+      }, function (e) { if (!done) { done = true; clearTimeout(timer); reject(e); } });
+    });
+  }
+  function sleepMs(ms) { return new Promise(function (res) { setTimeout(res, Math.max(0, ms)); }); }
+  function contestPost(path, body) {
+    contest.lastRequestAt = performance.now();
+    return fetchWithTimeout(CONTEST_URL + path, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify(body)
+    }, 4000);
+  }
+  function retryAfterMs(j, fallbackSec) {
+    var sec = (j && Number(j.retryAfter)) || fallbackSec || 5;
+    return Math.min(40000, Math.max(1000, sec * 1000 + 250));
+  }
+  // Single-flight seed fetch. Resolves true if a usable seed is cached.
+  function ensureSeed() {
+    if (contest.seedToken) return Promise.resolve(true);
+    if (contest.seedPromise) return contest.seedPromise;
+    if (typeof fetch === "undefined") { contest.status = "unavailable"; return Promise.resolve(false); }
+    if (contest.status !== "coding" && contest.status !== "waiting") contest.status = "seeding";
+    var attempts = 0;
+    function attempt(isRetry) {
+      attempts++;
+      // respect our own 30s window before touching the server; retries after
+      // a 429 already waited retryAfter, so do not double-wait
+      var waitOwn = (!isRetry && contest.lastRequestAt) ? (contest.lastRequestAt + 30250 - performance.now()) : 0;
+      var pre = waitOwn > 0 ? (contest.waitUntil = performance.now() + waitOwn, sleepMs(waitOwn)) : Promise.resolve();
+      return pre.then(function () {
+        return contestPost("/seed", { day: L.DAY });
+      }).then(function (r) {
+        if (r.status === 429) {
+          return r.json().catch(function () { return {}; }).then(function (j) {
+            if (attempts >= 3) throw new Error("seed_rate_limited");
+            var w = retryAfterMs(j, 30);
+            contest.waitUntil = performance.now() + w;
+            return sleepMs(w).then(function () { return attempt(true); });
+          });
+        }
+        return r.json().catch(function () { return {}; }).then(function (j) {
+          if (j && j.ok && j.seedToken) {
+            contest.seed = j.seed; contest.seedToken = j.seedToken;
+            contest.seedIssuedAt = performance.now(); contest.error = "";
+            if (contest.status === "seeding") contest.status = "seeded";
+            return true;
+          }
+          throw new Error((j && j.error) || "seed_failed");
+        });
+      });
+    }
+    contest.seedPromise = attempt().then(function (ok) {
+      contest.seedPromise = null; return ok;
+    }, function (e) {
+      contest.seedPromise = null;
+      contest.error = String(e && e.message || e);
+      if (contest.status === "seeding") contest.status = "unavailable";
+      return false;
+    });
+    return contest.seedPromise;
+  }
+  function scheduleSeedPrefetch() {
+    if (contest.seedToken || contest.seedPromise || contest.seedTimer) return;
+    var delay = Math.max(0, (contest.lastRequestAt || 0) + 30250 - performance.now());
+    contest.seedTimer = setTimeout(function () {
+      contest.seedTimer = null; ensureSeed();
+    }, delay);
+  }
+  // Called on every run start. Never refetches while an unused seed is held.
+  function contestRunStart() {
+    contest.runId++;
+    contest.code = null; contest.error = ""; contest.waitUntil = 0;
+    contest.startMs = performance.now();
+    snapshot = []; snapCount = 0; snapFirst = 0; snapLast = 0; lastSnapAt = -1; snapGap = 500;
+    if (contest.seedToken) {
+      contest.status = "seeded";
+      // same cached seed, spawns vary per restart via runId mix
+      rng = L.makeRng((contest.seed ^ Math.imul(contest.runId, 2654435761)) >>> 0);
+    } else {
+      contest.status = contest.seedPromise ? "seeding" : "idle";
+      ensureSeed(); // background; game playable immediately either way
+    }
+  }
+  function contestCode() {
+    var runId = contest.runId;
+    if (contest.codeRunId === runId) return; // already fetching for this run
+    var score = S.score;
+    var durationMs = Math.round(performance.now() - contest.startMs);
+    // Short/zero runs are not contest entries: no /code call, no countdown,
+    // exactly one status line. Seed stays cached for the next full run.
+    if (score <= 0 || durationMs < 15000 || snapCount < 5) {
+      contest.codeRunId = -1; contest.code = null;
+      contest.status = "tooshort"; contest.error = ""; contest.waitUntil = 0;
+      sharedMsg = "";
+      return;
+    }
+    contest.codeRunId = runId;
+    contest.status = "coding"; contest.error = "";
+    var samples = snapshot.slice();
+    if (samples.length > 30) {
+      var picked = [];
+      for (var i = 0; i < 30; i++) picked.push(samples[Math.floor(i * samples.length / 30)]);
+      samples = picked;
+    }
+    var snap = { samples: samples, count: snapCount, firstMs: snapFirst, lastMs: snapLast };
+    var startMs = contest.startMs;
+    function stale() { return runId !== contest.runId; }
+    function finish(ok, code, err) {
+      if (contest.codeRunId === runId) contest.codeRunId = -1;
+      contest.waitUntil = 0;
+      if (stale()) return; // never overwrite a newer run
+      if (ok) { contest.code = code; contest.status = "coded"; }
+      else { contest.status = "unavailable"; contest.error = err || ""; }
+    }
+    // wait for seed (bounded), then for rate window + seed age + min duration
+    var seedWait = contest.seedToken ? Promise.resolve(true)
+      : Promise.race([ensureSeed(), sleepMs(50000).then(function () { return !!contest.seedToken; })]);
+    seedWait.then(function (hasSeed) {
+      if (!hasSeed || !contest.seedToken) { finish(false, null, "no_seed"); scheduleSeedPrefetch(); return null; }
+      var earliest = Math.max(
+        contest.lastRequestAt + 30250,
+        contest.seedIssuedAt + 15250,
+        startMs + 15250);
+      var wait = earliest - performance.now();
+      if (wait > 0) {
+        contest.status = "waiting"; contest.waitUntil = performance.now() + wait;
+        return sleepMs(wait);
+      }
+      return null;
+    }).then(function (v) {
+      if (v === null && contest.codeRunId !== runId) return null; // finished above
+      if (!contest.seedToken) return null;
+      contest.status = "coding"; contest.waitUntil = 0;
+      var payload = { day: L.DAY, score: score, cap: L.CAP,
+        seedToken: contest.seedToken, seed: contest.seed,
+        durationMs: Math.round(performance.now() - startMs),
+        inputSnapshot: snap };
+      function attempt() { return contestPost("/code", payload); }
+      return attempt().then(function (r) {
+        if (r.status === 429) {
+          return r.json().catch(function () { return {}; }).then(function (j) {
+            var w = retryAfterMs(j, 30);
+            if (!stale()) { contest.status = "waiting"; contest.waitUntil = performance.now() + w; }
+            return sleepMs(w).then(function () {
+              if (!stale()) { contest.status = "coding"; contest.waitUntil = 0; }
+              return attempt();
+            });
+          });
+        }
+        return r;
+      }).then(function (r) { return r.json().catch(function () { return {}; }); })
+      .then(function (j) {
+        // seed is single-use once server accepted/rejected the code call;
+        // clear it unless rejection was purely rate-limit (handled above)
+        if (j && j.ok && j.code) {
+          contest.seed = null; contest.seedToken = null; contest.seedIssuedAt = 0;
+          finish(true, j.code);
+        } else {
+          var err = (j && j.error) || "code_failed";
+          if (err !== "rate_limited") { contest.seed = null; contest.seedToken = null; contest.seedIssuedAt = 0; }
+          finish(false, null, err);
+        }
+        scheduleSeedPrefetch();
+      });
+    }).catch(function (e) {
+      finish(false, null, String(e && e.message || e));
+      scheduleSeedPrefetch();
+    });
+  }
+  function contestPending() {
+    return contest.codeRunId === contest.runId &&
+      (contest.status === "coding" || contest.status === "waiting");
+  }
+  function contestWaitSec() {
+    return Math.max(0, Math.ceil((contest.waitUntil - performance.now()) / 1000));
+  }
+
+
+  // ---- game flow ----
+  function nextChopGolden() { return L.isGoldenChop(S.chopped + 1); }
+  function initSegments() {
+    segments = [];
+    for (var i = 0; i < 14; i++) segments.push(L.makeSegment(rng, elapsed, i));
+  }
+  function reset() {
+    var best = S.best;
+    S = L.makeState(); S.best = best; S.screen = "playing";
+    particles = []; floaters = []; elapsed = 0; sharedMsg = "";
+    cooldownLeft = 0; flying = []; dropAnim = 1; swingT = 1; hitFlash = 0;
+    contestRunStart();
+    initSegments();
+  }
+  function burst(x, y, color, n, spd) {
+    for (var j = 0; j < n; j++) {
+      var a = Math.random() * 6.283, v = (0.3 + Math.random() * 0.7) * (spd || 240);
+      particles.push({ x: x, y: y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 60,
+        life: 0.45 + Math.random() * 0.45, age: 0, color: color, r: 2 + Math.random() * 3.5 });
+    }
+  }
+  function floater(x, y, text, color, big) {
+    floaters.push({ x: x, y: y, text: text, color: color, age: 0, big: !!big });
+  }
+  function trunkX() { return WW / 2; }
+  // One accepted chop from `side` (-1 left, 1 right). Returns true if
+  // it counted (not on cooldown). The bottom segment flies off, the
+  // stack drops, and the incoming segment's branch is judged against
+  // the side the lumberjack now stands on.
+  function chop(side, x, y) {
+    if (S.screen !== "playing") return false;
+    if (cooldownLeft > 0) return false;
+    cooldownLeft = L.COOLDOWN;
+    S.side = side;
+    swingT = 0;
+    recordInput(x == null ? WW / 2 + side * WW / 4 : x, y == null ? 560 : y, "tap");
+    var golden = nextChopGolden();
+    var choppedBranch = segments.shift();
+    segments.push(L.makeSegment(rng, elapsed, 99));
+    dropAnim = 0;
+    flying.push({ x: trunkX(), y: GROUND_Y - SEG_H / 2, vx: -side * (300 + Math.random() * 120),
+      vy: -260 - Math.random() * 80, rot: 0, vr: -side * (4 + Math.random() * 3), t: 0,
+      branch: choppedBranch, golden: golden });
+    var incoming = segments[0];
+    if (L.isHit(incoming, side)) {
+      S.mistakes++; S.hearts--;
+      S.chain = 0; S.combo = 1;
+      hitFlash = 0.45;
+      shake = Math.max(shake, 13);
+      floater(trunkX() + side * 120, 470, "BRANCH! -1 ♥", "#ff5d7a", true);
+      burst(trunkX() + side * 90, 560, "#2ee66b", 24, 260);
+      tone(320, 0.32, "sawtooth", 0.12, 70);
+      buzz(90);
+      if (S.hearts <= 0) { endGame(); }
+      return true;
+    }
+    var pts = L.scorePoints(S.combo, golden);
+    S.score += pts; S.chopped++;
+    if (golden) S.golden++;
+    S.chain++;
+    var nc = L.comboForChain(S.chain);
+    if (nc > S.combo) { S.combo = nc; floater(trunkX(), 300, "COMBO x" + S.combo + "!", "#ffd94d", true); }
+    floater(trunkX() + side * 118, 500, "+" + pts + (golden ? " ★" : ""), golden ? "#ffd94d" : "#bffcff", golden);
+    if (golden) floater(trunkX(), 448, "GOLDEN LOG! 🪵", "#ffd94d", false);
+    burst(trunkX() + side * (TRUNK_W / 2), GROUND_Y - SEG_H / 2, golden ? "#ffd94d" : "#e8a85c", golden ? 40 : 20, 320);
+    shake = Math.max(shake, golden ? 8 : 3);
+    tone(150, 0.10, "square", 0.16, 55);                       // axe thock
+    setTimeout(function () { tone(golden ? 1180 : 620 + S.combo * 60, 0.16, "triangle", 0.10, golden ? 1760 : 900); }, 50);
+    buzz(golden ? 45 : 20);
+    return true;
+  }
+  function endGame() {
+    if (S.screen !== "playing") return;
+    var bonus = L.flawlessBonus(S.mistakes, S.chopped);
+    S.flawless = bonus > 0;
+    S.score += bonus;
+    S.screen = "over"; sharedMsg = "";
+    overAt = performance.now();
+    if (S.score > S.best) {
+      S.best = S.score;
+      try { localStorage.setItem("neon_lumberjack_best", String(S.best)); } catch (e) {}
+    }
+    tone(660, 0.25, "triangle", 0.12);
+    setTimeout(function () { tone(880, 0.3, "triangle", 0.12); }, 160);
+    setTimeout(function () { tone(1320, 0.4, "triangle", 0.12); }, 340);
+    contestCode();
+  }
+  function shareText() {
+    return "I scored " + S.score + " on Day 98 Neon Lumberjack — beat me: https://raymartin361.github.io/daily-games/neon-lumberjack/" +
+      (contest.code ? " Contest code: " + contest.code : "");
+  }
+  function doShare() {
+    var text = shareText();
+    if (navigator.share) {
+      navigator.share({ title: "Day 98: Neon Lumberjack", text: text }).then(function () {
+        sharedMsg = "Shared!";
+      }).catch(function () {});
+    } else if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () { sharedMsg = "Copied to clipboard!"; })
+        .catch(function () { sharedMsg = "Copy failed — screenshot it!"; });
+    } else sharedMsg = "Screenshot your score!";
+  }
+  function shareRect() { return { x: WW / 2 - 196, y: 548, w: 184, h: 56 }; }
+  function againRect() { return { x: WW / 2 + 12, y: 548, w: 184, h: 56 }; }
+  function inRect(p, r) { return p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h; }
+
+  // ---- input ----
+  function toWorld(cx, cy) { return { x: (cx - offX) / scale, y: (cy - offY) / scale }; }
+  function pointerDown(cx, cy) {
+    audio();
+    var p = toWorld(cx, cy);
+    if (S.screen === "title") { reset(); return; }
+    if (S.screen === "over") {
+      if (inRect(p, shareRect())) { doShare(); return; }
+      if (contestPending()) return; // countdown on card is the single status
+      if (performance.now() - overAt > 700) reset();
+      return;
+    }
+    chop(p.x < WW / 2 ? -1 : 1, p.x, p.y);
+  }
+  canvas.addEventListener("pointerdown", function (e) { pointerDown(e.clientX, e.clientY); });
+  window.addEventListener("keydown", function (e) {
+    var k = e.key.toLowerCase();
+    if (k === "m") muted = !muted;
+    if (S.screen === "playing" && (e.key === "ArrowLeft" || k === "a")) chop(-1);
+    if (S.screen === "playing" && (e.key === "ArrowRight" || k === "d")) chop(1);
+    if ((e.key === " " || e.key === "Enter") && S.screen !== "playing") pointerDown(VW / 2, VH / 2);
+    if (e.key === " " || e.key.indexOf("Arrow") === 0) e.preventDefault();
+  });
+
+  // ---- update ----
+  function update(dt) {
+    var j;
+    for (j = particles.length - 1; j >= 0; j--) {
+      var p = particles[j]; p.age += dt;
+      p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 380 * dt;
+      if (p.age >= p.life) particles.splice(j, 1);
+    }
+    for (j = floaters.length - 1; j >= 0; j--) {
+      floaters[j].age += dt; floaters[j].y -= 46 * dt;
+      if (floaters[j].age > 1.05) floaters.splice(j, 1);
+    }
+    for (j = 0; j < snow.length; j++) {
+      snow[j].y += snow[j].vy * dt;
+      if (snow[j].y > 1.02) { snow[j].y = -0.02; snow[j].x = Math.random(); }
+    }
+    for (j = flying.length - 1; j >= 0; j--) {
+      var f = flying[j]; f.t += dt;
+      f.x += f.vx * dt; f.y += f.vy * dt; f.vy += 1100 * dt; f.rot += f.vr * dt;
+      if (f.t > 0.9) flying.splice(j, 1);
+    }
+    if (shake > 0) shake = Math.max(0, shake - dt * 42);
+    if (hitFlash > 0) hitFlash -= dt;
+    if (dropAnim < 1) dropAnim = Math.min(1, dropAnim + dt / 0.12);
+    if (swingT < 1) swingT = Math.min(1, swingT + dt / 0.22);
+    if (S.screen !== "playing") return;
+    elapsed += dt;
+    S.timeLeft = L.timeLeftAt(elapsed);
+    if (S.timeLeft <= 0) { endGame(); return; }
+    if (cooldownLeft > 0) cooldownLeft = Math.max(0, cooldownLeft - dt);
+    if (AUTO && cooldownLeft <= 0) {
+      // autoplay chops from the side the incoming branch won't hit
+      chop(L.safeSide(segments[1], S.side));
+    }
+  }
+
+  // ---- drawing ----
+  function rr(x, y, w, h, r) {
+    r = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+  function text(str, x, y, size, color, align, weight) {
+    ctx.font = (weight || 800) + " " + size + "px 'Segoe UI',system-ui,sans-serif";
+    ctx.textAlign = align || "center";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = color;
+    ctx.fillText(str, x, y);
+  }
+  function drawSegment(cx, cy, branch, golden, alpha) {
+    ctx.save();
+    if (alpha != null) ctx.globalAlpha = alpha;
+    // branch first (behind trunk edge)
+    if (branch !== 0) {
+      var bx = cx + branch * (TRUNK_W / 2);
+      ctx.strokeStyle = "#7a4a21"; ctx.lineWidth = 13; ctx.lineCap = "round";
+      ctx.shadowColor = "rgba(46,230,107,0.5)"; ctx.shadowBlur = 8;
+      ctx.beginPath();
+      ctx.moveTo(bx, cy + 6);
+      ctx.quadraticCurveTo(bx + branch * 52, cy - 4, bx + branch * 96, cy - 20);
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+      // neon leaves
+      var leaves = [[88, -26, 21], [66, -34, 16], [104, -8, 15], [52, -18, 13]];
+      for (var li = 0; li < leaves.length; li++) {
+        ctx.fillStyle = li % 2 ? "#1d9e75" : "#2ee66b";
+        ctx.shadowColor = "#2ee66b"; ctx.shadowBlur = 12;
+        ctx.beginPath();
+        ctx.arc(bx + branch * leaves[li][0], cy + leaves[li][1], leaves[li][2], 0, 6.283);
+        ctx.fill();
+      }
+      ctx.shadowBlur = 0;
+    }
+    // trunk segment
+    ctx.fillStyle = golden ? "#8a5c06" : "#5b3416";
+    ctx.shadowColor = golden ? "#ffd94d" : "rgba(232,168,92,0.45)";
+    ctx.shadowBlur = golden ? 26 : 8;
+    rr(cx - TRUNK_W / 2, cy - SEG_H / 2 + 2, TRUNK_W, SEG_H - 4, 10); ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = golden ? "#ffd94d" : "#a06a34"; ctx.lineWidth = 3;
+    rr(cx - TRUNK_W / 2, cy - SEG_H / 2 + 2, TRUNK_W, SEG_H - 4, 10); ctx.stroke();
+    // bark stripes
+    ctx.strokeStyle = golden ? "rgba(255,233,138,0.7)" : "rgba(46,24,8,0.55)";
+    ctx.lineWidth = 4;
+    for (var sx = -36; sx <= 36; sx += 24) {
+      ctx.beginPath();
+      ctx.moveTo(cx + sx, cy - SEG_H / 2 + 8);
+      ctx.quadraticCurveTo(cx + sx + 5, cy, cx + sx, cy + SEG_H / 2 - 8);
+      ctx.stroke();
+    }
+    if (golden) text("★", cx, cy + 1, 26, "#ffe98a");
+    ctx.restore();
+  }
+  function drawLumberjack() {
+    var side = S.side;
+    var x = trunkX() + side * 118;
+    var ground = GROUND_Y;
+    var dir = -side;                   // faces the trunk
+    ctx.save();
+    ctx.translate(x, ground);
+    ctx.scale(dir, 1);
+    if (hitFlash > 0) ctx.rotate(-0.14 * (hitFlash / 0.45));
+    // boots + legs
+    ctx.fillStyle = "#2b3a8f";
+    rr(-20, -52, 15, 46, 6); ctx.fill();
+    rr(7, -52, 15, 46, 6); ctx.fill();
+    ctx.fillStyle = "#3a2410";
+    rr(-24, -10, 24, 10, 4); ctx.fill();
+    rr(4, -10, 24, 10, 4); ctx.fill();
+    // plaid shirt torso
+    ctx.fillStyle = "#d92b4f";
+    ctx.shadowColor = "rgba(255,93,122,0.6)"; ctx.shadowBlur = 12;
+    rr(-24, -108, 48, 60, 12); ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = "rgba(90,10,30,0.65)"; ctx.lineWidth = 4;
+    for (var px = -14; px <= 14; px += 14) { ctx.beginPath(); ctx.moveTo(px, -106); ctx.lineTo(px, -50); ctx.stroke(); }
+    for (var py = -94; py <= -62; py += 16) { ctx.beginPath(); ctx.moveTo(-22, py); ctx.lineTo(22, py); ctx.stroke(); }
+    // back arm
+    ctx.strokeStyle = "#d92b4f"; ctx.lineWidth = 13; ctx.lineCap = "round";
+    ctx.beginPath(); ctx.moveTo(-16, -96); ctx.lineTo(-30, -62); ctx.stroke();
+    // head + beard + beanie
+    ctx.fillStyle = "#f2b183";
+    ctx.beginPath(); ctx.arc(2, -126, 19, 0, 6.283); ctx.fill();
+    ctx.fillStyle = "#7a4a21";
+    ctx.beginPath(); ctx.arc(8, -114, 14, 0.1, 3.0); ctx.fill();
+    ctx.fillStyle = "#ff8c1a";
+    ctx.shadowColor = "rgba(255,140,26,0.7)"; ctx.shadowBlur = 10;
+    ctx.beginPath(); ctx.arc(0, -134, 20, Math.PI, 6.283); ctx.fill();
+    rr(-21, -138, 42, 9, 4); ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = "#ffffff";
+    ctx.beginPath(); ctx.arc(0, -154, 6, 0, 6.283); ctx.fill();
+    // eye
+    ctx.fillStyle = "#221104";
+    ctx.beginPath(); ctx.arc(12, -128, 2.6, 0, 6.283); ctx.fill();
+    // swinging arm + axe (toward trunk, +x in local space)
+    var swing = swingT < 1 ? Math.sin(swingT * Math.PI) : 0;
+    var ang = -0.5 + swing * 1.15;     // raised -> chopped down
+    ctx.save();
+    ctx.translate(16, -96);
+    ctx.rotate(ang);
+    ctx.strokeStyle = "#d92b4f"; ctx.lineWidth = 13; ctx.lineCap = "round";
+    ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(30, 10); ctx.stroke();
+    ctx.fillStyle = "#f2b183";
+    ctx.beginPath(); ctx.arc(31, 10, 7, 0, 6.283); ctx.fill();
+    // axe handle + head
+    ctx.strokeStyle = "#a06a34"; ctx.lineWidth = 7;
+    ctx.beginPath(); ctx.moveTo(24, 22); ctx.lineTo(58, -26); ctx.stroke();
+    ctx.fillStyle = "#cfe8ff";
+    ctx.shadowColor = "#6cf0ff"; ctx.shadowBlur = 12;
+    ctx.beginPath();
+    ctx.moveTo(52, -38); ctx.lineTo(76, -30); ctx.lineTo(72, -6); ctx.lineTo(50, -12);
+    ctx.closePath(); ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.restore();
+    ctx.restore();
+  }
+  function drawPine(x, baseY, h, color) {
+    ctx.fillStyle = color;
+    ctx.fillRect(x - 5, baseY - h * 0.16, 10, h * 0.16);
+    for (var t = 0; t < 3; t++) {
+      var w = h * (0.42 - t * 0.09), y = baseY - h * (0.12 + t * 0.26);
+      ctx.beginPath();
+      ctx.moveTo(x - w / 2, y); ctx.lineTo(x + w / 2, y); ctx.lineTo(x, y - h * 0.34);
+      ctx.closePath(); ctx.fill();
+    }
+  }
+  function drawScene() {
+    var g = ctx.createLinearGradient(0, 0, 0, WH);
+    g.addColorStop(0, "#0d2b4a"); g.addColorStop(0.55, "#0a2438"); g.addColorStop(1, "#071826");
+    ctx.fillStyle = g; ctx.fillRect(0, 0, WW, WH);
+    var j;
+    for (j = 0; j < stars.length; j++) {
+      var st = stars[j];
+      ctx.globalAlpha = 0.35 + 0.3 * Math.sin(elapsed * 2 + st.ph);
+      ctx.fillStyle = "#dff4ff";
+      ctx.beginPath(); ctx.arc(st.x * WW, L.HUD_H + st.y * (WH - L.HUD_H), st.s, 0, 6.283); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    // moon
+    ctx.fillStyle = "#fff3c4";
+    ctx.shadowColor = "#ffd94d"; ctx.shadowBlur = 26;
+    ctx.beginPath(); ctx.arc(WW - 64, 132, 24, 0, 6.283); ctx.fill();
+    ctx.shadowBlur = 0;
+    // background pines
+    drawPine(WW * 0.08, GROUND_Y + 4, 240, "#0e3a34");
+    drawPine(WW * 0.20, GROUND_Y + 4, 170, "#0b2f2c");
+    drawPine(WW * 0.92, GROUND_Y + 4, 260, "#0e3a34");
+    drawPine(WW * 0.80, GROUND_Y + 4, 160, "#0b2f2c");
+    // snowy ground
+    ctx.fillStyle = "#dcefff";
+    ctx.fillRect(0, GROUND_Y, WW, WH - GROUND_Y);
+    ctx.fillStyle = "rgba(108,240,255,0.35)";
+    ctx.fillRect(0, GROUND_Y, WW, 5);
+    // tree stack (bottom segment at lumberjack height)
+    var dropOff = -(1 - dropAnim) * SEG_H;
+    var goldenNext = nextChopGolden();
+    for (j = Math.min(segments.length, 10) - 1; j >= 0; j--) {
+      var cy = GROUND_Y - SEG_H / 2 - j * SEG_H + dropOff;
+      if (cy < L.HUD_H - SEG_H) continue;
+      drawSegment(trunkX(), cy, segments[j], j === 0 && goldenNext && S.screen !== "title");
+    }
+    // flying chopped segments
+    for (j = 0; j < flying.length; j++) {
+      var f = flying[j];
+      ctx.save();
+      ctx.translate(f.x, f.y); ctx.rotate(f.rot);
+      drawSegment(0, 0, f.branch, f.golden, Math.max(0, 1 - f.t / 0.9));
+      ctx.restore();
+    }
+    drawLumberjack();
+    if (S.screen === "playing" || S.screen === "over") {
+      // tap-side hints
+      ctx.globalAlpha = 0.85;
+      text("◀ CHOP", 64, GROUND_Y + 32, 19, S.side === -1 ? "#0d5c46" : "#5a7a96");
+      text("CHOP ▶", WW - 64, GROUND_Y + 32, 19, S.side === 1 ? "#0d5c46" : "#5a7a96");
+      ctx.globalAlpha = 1;
+    }
+    // falling snow
+    ctx.fillStyle = "rgba(255,255,255,0.85)";
+    for (j = 0; j < snow.length; j++) {
+      var sn = snow[j];
+      ctx.beginPath();
+      ctx.arc(sn.x * WW + Math.sin(elapsed * 1.4 + sn.ph) * 10, L.HUD_H + sn.y * (WH - L.HUD_H), sn.r, 0, 6.283);
+      ctx.fill();
+    }
+    for (j = 0; j < particles.length; j++) {
+      var pp = particles[j];
+      ctx.globalAlpha = Math.max(0, 1 - pp.age / pp.life);
+      ctx.fillStyle = pp.color;
+      ctx.beginPath(); ctx.arc(pp.x, pp.y, pp.r, 0, 6.283); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    for (j = 0; j < floaters.length; j++) {
+      var fl = floaters[j];
+      ctx.globalAlpha = Math.max(0, 1 - fl.age / 1.05);
+      ctx.shadowColor = "rgba(4,20,32,0.9)"; ctx.shadowBlur = 6;
+      text(fl.text, fl.x, fl.y, fl.big ? 30 : 21, fl.color);
+      ctx.shadowBlur = 0;
+    }
+    ctx.globalAlpha = 1;
+    if (hitFlash > 0) {
+      ctx.fillStyle = "rgba(255,59,87," + (0.16 * hitFlash / 0.45) + ")";
+      ctx.fillRect(0, 0, WW, WH);
+    }
+  }
+  function drawHUD() {
+    ctx.fillStyle = "rgba(7,24,38,0.94)";
+    ctx.fillRect(0, 0, WW, L.HUD_H);
+    text("SCORE", 66, 15, 13, "#a8c8ff");
+    text(String(S.score), 66, 40, 27, "#ffffff");
+    text("TIME", WW / 2, 15, 13, "#a8c8ff");
+    text(String(Math.ceil(S.timeLeft)), WW / 2, 40, 30, S.timeLeft <= 10 ? "#ff5d7a" : "#6cf0ff");
+    var hearts = "";
+    for (var i = 0; i < L.MAX_HEARTS; i++) hearts += i < S.hearts ? "♥" : "♡";
+    text(hearts, WW - 70, 24, 26, "#ff5d7a");
+    text("COMBO x" + S.combo, WW - 70, 52, 16, S.combo >= 4 ? "#ffd94d" : "#8dff9a");
+    text("CHOPPED " + S.chopped, 66, L.HUD_H - 16, 12, "#8dff9a");
+    if (S.screen === "playing" && nextChopGolden()) {
+      text("★ NEXT LOG GOLDEN 5x ★", WW / 2, L.HUD_H - 14, 14, "#ffd94d");
+    }
+    ctx.fillStyle = "rgba(255,255,255,0.14)";
+    ctx.fillRect(0, L.HUD_H - 5, WW, 5);
+    ctx.fillStyle = S.timeLeft <= 10 ? "#ff5d7a" : "#2ee66b";
+    ctx.fillRect(0, L.HUD_H - 5, WW * (S.timeLeft / L.GAME_TIME), 5);
+  }
+  function drawTitle() {
+    drawScene();
+    ctx.fillStyle = "rgba(7,24,38,0.72)";
+    ctx.fillRect(0, L.HUD_H, WW, WH - L.HUD_H);
+    text("— NEON —", WW / 2, 158, 30, "#a8ffd8");
+    text("LUMBERJACK", WW / 2, 214, 54, "#ffffff");
+    text("Day 98 · 60 seconds of tree-chopping chaos!", WW / 2, 260, 17, "#d8ffe9", "center", 600);
+    text("🏆 $1 contest today — highest score wins!", WW / 2, 290, 17, "#ffd94d");
+    text("Tap LEFT or RIGHT to chop that side: 100 x combo", WW / 2, 330, 16, "#e8ecff", "center", 600);
+    text("Branch drops on your side = -1 ♥ · dodge it!", WW / 2, 358, 16, "#ff9a9a", "center", 600);
+    text("Chain 4 chops to raise combo · every 6th log GOLDEN 5x", WW / 2, 386, 15, "#ffd94d", "center", 600);
+    var pulse = 1 + Math.sin(elapsed * 4) * 0.04;
+    ctx.save(); ctx.translate(WW / 2, 462); ctx.scale(pulse, pulse);
+    ctx.fillStyle = "#1d9e75"; rr(-150, -32, 300, 64, 32); ctx.fill();
+    text("🪓  START CHOPPING", 0, 2, 23, "#ffffff");
+    ctx.restore();
+    text("or ArrowLeft / ArrowRight keys", WW / 2, 516, 14, "#a8c8ff", "center", 600);
+    if (S.best > 0) text("Best: " + S.best, WW / 2, 550, 18, "#a8c8ff", "center", 600);
+  }
+  function drawOver() {
+    drawScene();
+    ctx.fillStyle = "rgba(7,24,38,0.68)";
+    ctx.fillRect(0, L.HUD_H, WW, WH - L.HUD_H);
+    ctx.fillStyle = "rgba(10,44,54,0.96)";
+    rr(WW / 2 - 212, 128, 424, 452, 24); ctx.fill();
+    ctx.strokeStyle = "#2ee66b"; ctx.lineWidth = 3;
+    rr(WW / 2 - 212, 128, 424, 452, 24); ctx.stroke();
+    text(S.hearts <= 0 ? "TIMBER! 🪵" : "TIME'S UP! 🪓", WW / 2, 172, 32, "#ffffff");
+    text("Day 98: Neon Lumberjack", WW / 2, 210, 19, "#a8ffd8", "center", 600);
+    text("Score " + S.score, WW / 2, 262, 44, "#6cf0ff");
+    text("Chopped: " + S.chopped + "   ★ Golden: " + S.golden + "   Branch hits: " + S.mistakes, WW / 2, 314, 16, "#e8ecff", "center", 600);
+    if (S.flawless) text("FLAWLESS +500 — not a scratch!", WW / 2, 346, 18, "#ffd94d");
+    text("Best: " + S.best, WW / 2, 384, 18, "#a8c8ff", "center", 600);
+    // exactly one contest status line
+    if (contest.code) {
+      text("🏆 Contest code: " + contest.code, WW / 2, 440, 18, "#ffd94d");
+      text("Comment score + code to enter ($1!)", WW / 2, 472, 15, "#dbe8ff", "center", 600);
+    } else if (contest.status === "tooshort") {
+      text("🏆 Play a full run to get a contest code", WW / 2, 456, 16, "#ffd94d", "center", 600);
+    } else if (contest.status === "coding" || contest.status === "waiting" || contest.status === "seeding") {
+      var wsec = contestWaitSec();
+      text(wsec > 0 ? "🏆 Contest code in " + wsec + "s…" : "🏆 Getting your contest code…", WW / 2, 456, 17, "#ffd94d");
+    } else {
+      text("🏆 Contest code unavailable this run", WW / 2, 456, 16, "#9aa4d8", "center", 600);
+    }
+    if (sharedMsg) text(sharedMsg, WW / 2, 506, 15, "#8dff9a", "center", 600);
+    var sr = shareRect(), ar = againRect();
+    ctx.fillStyle = "#1d9e75"; rr(sr.x, sr.y, sr.w, sr.h, 28); ctx.fill();
+    text("📣 SHARE", sr.x + sr.w / 2, sr.y + sr.h / 2 + 1, 22, "#ffffff");
+    ctx.fillStyle = "#b95c06"; rr(ar.x, ar.y, ar.w, ar.h, 28); ctx.fill();
+    text("↻ PLAY AGAIN", ar.x + ar.w / 2, ar.y + ar.h / 2 + 1, 22, "#ffffff");
+  }
+  function draw() {
+    var dpr = canvas._dpr || 1;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = "#071826";
+    ctx.fillRect(0, 0, VW, VH);
+    ctx.translate(offX, offY);
+    ctx.scale(scale, scale);
+    if (shake > 0) ctx.translate((Math.random() - 0.5) * shake, (Math.random() - 0.5) * shake);
+    if (S.screen === "title") drawTitle();
+    else if (S.screen === "over") drawOver();
+    else drawScene();
+    drawHUD();
+  }
+  var last = performance.now();
+  function frame(now) {
+    var dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
+    last = now;
+    if (S.screen !== "playing") elapsed += dt;
+    update(dt);
+    draw();
+    requestAnimationFrame(frame);
+  }
+  rng = L.makeRng(98);
+  initSegments();
+  resize();
+  ensureSeed(); // fetch at page load so 30s window elapses during title+play
+  if (AUTO) reset();
+  requestAnimationFrame(frame);
+
+  window.__game = {
+    state: function () {
+      var o = {}; for (var k in S) o[k] = S[k];
+      o.elapsed = elapsed;
+      o.segments = segments.slice();
+      o.cooldownLeft = cooldownLeft;
+      o.nextGolden = nextChopGolden();
+      o.world = { w: WW, h: WH };
+      o.contest = { status: contest.status, code: contest.code, hasSeed: !!contest.seedToken, runId: contest.runId, waitSec: contestWaitSec(), error: contest.error, pending: contestPending() };
+      o.snapshotCount = snapCount;
+      return o;
+    },
+    start: reset,
+    chop: chop,
+    shareRect: shareRect,
+    againRect: againRect,
+    setSegments: function (arr) {
+      segments = arr.slice();
+      while (segments.length < 14) segments.push(0);
+    },
+    setSide: function (s) { S.side = s; },
+    setChain: function (n) { S.chain = n; S.combo = L.comboForChain(n); },
+    setChopped: function (n) { S.chopped = n; },
+    setScore: function (n) { S.score = n; },
+    setHearts: function (n) { S.hearts = n; },
+    setCooldown: function (s) { cooldownLeft = s; },
+    setTimeLeft: function (t) { elapsed = L.GAME_TIME - t; S.timeLeft = t; },
+    world: function () { return { w: WW, h: WH }; },
+    spark: function (x, y, color, n) { burst(x, y, color || "#ffd94d", n || 26, 320); },
+    clearFx: function () { particles = []; floaters = []; flying = []; },
+    addFloater: floater
+  };
+})();
+</script>
+</body>
+</html>
